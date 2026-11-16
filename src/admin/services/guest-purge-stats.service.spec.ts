@@ -65,6 +65,14 @@ describe('guest purge accounting', () => {
     expect(result.firstRecordDate).toBeNull();
   });
 
+  it('falls back to zeros for the dashboard when the stats table is missing', async () => {
+    const query = jest.fn().mockRejectedValue(new Error("Table 'guest_purge_daily_stats' doesn't exist"));
+    const service = new GuestPurgeStatsService({ query } as unknown as Repository<User>);
+    jest.spyOn((service as unknown as { logger: { error: () => void } }).logger, 'error').mockImplementation(() => undefined);
+    expect(await service.getSummaryOrEmpty()).toMatchObject({ totalDeleted: 0, todayDeleted: 0, firstRecordDate: null });
+    await expect(service.getDailyStats()).rejects.toThrow();
+  });
+
   it.each([
     ['2026-02-30', '2026-11-11'], ['2026-11-11', '2026-11-10'],
     ['2026-11-10', '2026-11-12'], ['2025-01-01', '2026-11-11'],

@@ -66,7 +66,7 @@ export class AdminDashboardController {
       this.episodeRepo.count(),
       this.bannerRepo.count(),
       this.commentRepo.count(),
-      this.purgeStats.getSummary(),
+      this.purgeStats.getSummaryOrEmpty(),
     ]);
 
     // 最新登录 & 活跃会话数

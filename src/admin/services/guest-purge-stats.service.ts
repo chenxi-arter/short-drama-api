@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { EntityManager, Repository } from 'typeorm';
 import { User } from '../../user/entity/user.entity';
@@ -9,6 +9,8 @@ const DAY = 86400000;
 
 @Injectable()
 export class GuestPurgeStatsService {
+  private readonly logger = new Logger(GuestPurgeStatsService.name);
+
   constructor(@InjectRepository(User) private readonly userRepo: Repository<User>) {}
 
   private today(): string {
@@ -48,6 +50,23 @@ export class GuestPurgeStatsService {
       policy: getGuestPurgePolicy(),
       firstRecordDate: (rows[0]?.firstRecordDate ?? null) as string | null,
     };
+  }
+
+  /** Dashboard overview must still load if the stats table has not been migrated yet. */
+  async getSummaryOrEmpty(): Promise<Awaited<ReturnType<GuestPurgeStatsService['getSummary']>>> {
+    try {
+      return await this.getSummary();
+    } catch (error) {
+      this.logger.error(`[游客清理] 读取清理统计失败，首页按 0 显示: ${(error as Error)?.message ?? error}`);
+      return {
+        totalDeleted: 0,
+        todayDeleted: 0,
+        last7DaysDeleted: 0,
+        monthDeleted: 0,
+        policy: getGuestPurgePolicy(),
+        firstRecordDate: null,
+      };
+    }
   }
 
   private parseDate(value: string): number {
