@@ -12,6 +12,7 @@ import { WatchLog } from '../../video/entity/watch-log.entity';
 import { UserOnlineDaily } from '../../user/entity/user-online-daily.entity';
 import { REDIS_CLIENT } from '../../core/redis/redis.module';
 import { AdminJwtAuthGuard } from '../guards/admin-jwt-auth.guard';
+import { GuestPurgeStatsService } from '../services/guest-purge-stats.service';
 import { GuestRetentionService } from '../services/guest-retention.service';
 
 type AdminUserListRaw = {
@@ -55,6 +56,7 @@ export class AdminUsersController {
     @Inject(REDIS_CLIENT)
     private readonly redisClient: RedisClientType | null,
     private readonly guestRetentionService: GuestRetentionService,
+    private readonly purgeStats: GuestPurgeStatsService,
   ) {}
 
   @Get()
@@ -334,6 +336,14 @@ export class AdminUsersController {
    * GET /api/admin/users/guest-purge/preview?inactiveMonths=3
    * 只统计不删除：命中多少游客、都是谁、会连带删掉多少条数据。
    */
+  @Get('guest-purge/stats')
+  async guestPurgeStats(
+    @Query('startDate') startDate?: string,
+    @Query('endDate') endDate?: string,
+  ) {
+    return this.purgeStats.getDailyStats(startDate, endDate);
+  }
+
   @Get('guest-purge/preview')
   async previewGuestPurge(@Query('inactiveMonths') inactiveMonths?: string) {
     return this.guestRetentionService.preview({

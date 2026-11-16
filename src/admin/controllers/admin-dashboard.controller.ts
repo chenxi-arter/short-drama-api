@@ -13,6 +13,7 @@ import { Banner } from '../../video/entity/banner.entity';
 import { Comment } from '../../video/entity/comment.entity';
 import { WatchProgress } from '../../video/entity/watch-progress.entity';
 import { BrowseHistory } from '../../video/entity/browse-history.entity';
+import { GuestPurgeStatsService } from '../services/guest-purge-stats.service';
 import { AnalyticsService } from '../services/analytics.service';
 import { WatchLogsCleanupService } from '../../video/services/watch-logs-cleanup.service';
 import { AdminJwtAuthGuard } from '../guards/admin-jwt-auth.guard';
@@ -46,6 +47,7 @@ export class AdminDashboardController {
     @InjectRepository(WatchProgress) private readonly wpRepo: Repository<WatchProgress>,
     @InjectRepository(BrowseHistory) private readonly bhRepo: Repository<BrowseHistory>,
     private readonly analyticsService: AnalyticsService,
+    private readonly purgeStats: GuestPurgeStatsService,
     private readonly watchLogsCleanupService: WatchLogsCleanupService,
   ) {}
 
@@ -58,12 +60,13 @@ export class AdminDashboardController {
     const { startDate: todayStart, endDate: todayEnd } = this.analyticsService.getLocalDateRange(todayDateStr);
 
     // 基础计数
-    const [usersTotal, seriesTotal, episodesTotal, bannersTotal, commentsTotal] = await Promise.all([
+    const [usersTotal, seriesTotal, episodesTotal, bannersTotal, commentsTotal, purgeSummary] = await Promise.all([
       this.userRepo.count(),
       this.seriesRepo.count(),
       this.episodeRepo.count(),
       this.bannerRepo.count(),
       this.commentRepo.count(),
+      this.purgeStats.getSummary(),
     ]);
 
     // 最新登录 & 活跃会话数
@@ -137,10 +140,13 @@ export class AdminDashboardController {
     return {
       users: {
         total: usersTotal,
+        deletedGuestCount: purgeSummary.totalDeleted,
+        deletedGuestToday: purgeSummary.todayDeleted,
         newToday: newUsers24h,
         activeLogins,
         lastLoginAtLatest: latestRt?.createdAt ?? null,
       },
+      guestPurge: purgeSummary,
       series: { total: seriesTotal },
       episodes: { total: episodesTotal },
       banners: { 

@@ -42,6 +42,7 @@ import { WatchLogService } from '../video/services/watch-log.service';
 import { WatchLogsCleanupService } from '../video/services/watch-logs-cleanup.service';
 import { ExportOptimizationService } from './services/export-optimization.service';
 import { DauService } from './services/dau.service';
+import { GuestPurgeStatsService } from './services/guest-purge-stats.service';
 import { GuestRetentionService } from './services/guest-retention.service';
 
 @Module({
@@ -90,6 +91,7 @@ import { GuestRetentionService } from './services/guest-retention.service';
     ExportOptimizationService,
     DauService,
     GuestRetentionService,
+    GuestPurgeStatsService,
   ],
 })
 export class AdminModule {}

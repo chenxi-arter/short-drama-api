@@ -31,28 +31,14 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
+import { GuestPurgeStatsService } from './guest-purge-stats.service';
 import { RedisClientType } from 'redis';
 import { User } from '../../user/entity/user.entity';
 import { REDIS_CLIENT } from '../../core/redis/redis.module';
 
-/** 默认判定周期：3 个月（按月 = 30 天折算） */
-export const DEFAULT_INACTIVE_MONTHS = 3;
-/**
- * 判定周期下限：2 个月（60 天）。
- *
- * 这是硬保护，不能低于 35 天。原因：
- * - Redis 的 DAU HyperLogLog（`dau:YYYYMMDD`）只保留 35 天，
- *   超过 35 天的日期没有任何 HLL 兜底，DAU 完全依赖 `user_online_daily` / `watch_logs`；
- * - 一旦把阈值压到 35 天以内，删掉的用户就可能有「最近 35 天内」的记录，
- *   这些日期的 DAU、在线时长会出现永久缺口，且无法用 HLL 补回来。
- * - 判定条件本身就要求「cutoff 之后零活动」，所以只要 cutoff ≥ 35 天前，
- *   被删用户在最近 35 天里必然没有任何记录 —— 数据天然准确。
- *
- * 留到 60 天是为了给阈值本身留 25 天余量，避免边界日期踩线。
- */
-export const MIN_INACTIVE_MONTHS = 2;
-/** 判定周期上限：60 个月，防止误传天数导致永不命中 */
-export const MAX_INACTIVE_MONTHS = 60;
+import { DEFAULT_INACTIVE_MONTHS, MIN_INACTIVE_MONTHS, MAX_INACTIVE_MONTHS, getGuestPurgePolicy } from './guest-purge-policy';
+export { DEFAULT_INACTIVE_MONTHS, MIN_INACTIVE_MONTHS, MAX_INACTIVE_MONTHS } from './guest-purge-policy';
+
 /** 默认单批删除条数 */
 export const DEFAULT_BATCH_SIZE = 200;
 /** 默认单次运行最多删除多少个用户 */
@@ -146,6 +132,7 @@ export class GuestRetentionService {
     private readonly userRepo: Repository<User>,
     @Inject(REDIS_CLIENT)
     private readonly redisClient: RedisClientType | null,
+    private readonly purgeStats: GuestPurgeStatsService,
   ) {}
 
   // ─────────────────────────── 定时任务 ───────────────────────────
@@ -174,7 +161,7 @@ export class GuestRetentionService {
 
     try {
       const result = await this.purge({
-        inactiveMonths: this.readPositiveNumber('GUEST_PURGE_INACTIVE_MONTHS', DEFAULT_INACTIVE_MONTHS),
+        inactiveMonths: getGuestPurgePolicy().inactiveMonths,
         batchSize: this.readPositiveNumber('GUEST_PURGE_BATCH_SIZE', DEFAULT_BATCH_SIZE),
         maxPerRun: this.readPositiveNumber('GUEST_PURGE_MAX_PER_RUN', DEFAULT_MAX_PER_RUN),
         dryRun: false,
@@ -301,7 +288,7 @@ export class GuestRetentionService {
         break;
       }
 
-      const batchResult = await this.deleteBatch(ids);
+      const batchResult = await this.deleteBatch(ids, cutoff, cutoffDate);
       this.addImpact(affected, batchResult.affected);
 
       // 死循环保护：选中了但一个都没删掉（例如全部在选中瞬间完成了转正），
@@ -316,10 +303,10 @@ export class GuestRetentionService {
       deletedUsers += batchResult.deletedUsers;
       batches += 1;
 
-      await this.clearOnlineCache(ids);
+      await this.clearOnlineCache(batchResult.deletedIds);
 
       this.logger.log(
-        `[游客清理] 第 ${batches} 批删除 ${ids.length} 个游客（累计 ${deletedUsers}）`,
+        `[游客清理] 第 ${batches} 批删除 ${batchResult.deletedUsers} 个游客（累计 ${deletedUsers}）`,
       );
     }
 
@@ -351,12 +338,29 @@ export class GuestRetentionService {
    */
   private async deleteBatch(
     ids: number[],
-  ): Promise<{ affected: GuestPurgeImpact; deletedUsers: number }> {
-    const idList = ids.join(',');
+    cutoff: Date,
+    cutoffDate: string,
+  ): Promise<{ affected: GuestPurgeImpact; deletedUsers: number; deletedIds: number[] }> {
     const affected = this.emptyImpact();
     let deletedUsers = 0;
+    let deletedIds: number[] = [];
 
     await this.userRepo.manager.transaction(async (manager) => {
+      // Lock before touching related data; another purge or conversion may have
+      // changed these users since the candidate query outside this transaction.
+      const locked: Array<{ id: number | string }> = await manager.query(
+        `SELECT id FROM users WHERE id IN (${ids.map(() => '?').join(',')}) ORDER BY id FOR UPDATE`,
+        ids,
+      );
+      if (!locked.length) return;
+      const where = this.buildCandidateWhere(cutoff, cutoffDate);
+      const eligible: Array<{ id: number | string }> = await manager.query(
+        `SELECT u.id FROM users u WHERE u.id IN (${locked.map(() => '?').join(',')}) AND ${where.sql}`,
+        [...locked.map(row => Number(row.id)), ...where.params],
+      );
+      deletedIds = eligible.map(row => Number(row.id));
+      if (!deletedIds.length) return;
+      const idList = deletedIds.join(',');
       const run = async (sql: string): Promise<number> => {
         const result = await manager.query(sql);
         return Number(result?.affectedRows ?? 0);
@@ -429,16 +433,15 @@ export class GuestRetentionService {
       const deleted = await run(
         `DELETE FROM users WHERE id IN (${idList}) AND is_guest = 1 AND email IS NULL AND telegram_id IS NULL`,
       );
-      deletedUsers = deleted;
-      if (deleted < ids.length) {
-        this.logger.warn(
-          `[游客清理] 本批 ${ids.length} 个候选中只有 ${deleted} 个仍是游客，` +
-            `其余可能在选中后已完成转正/绑定，已跳过`,
-        );
+      if (deleted !== deletedIds.length) {
+        throw new Error('游客清理资格发生变化，本批删除已回滚');
       }
+      // Failure to record the count rolls back this entire batch.
+      await this.purgeStats.recordDeleted(manager, deleted);
+      deletedUsers = deleted;
     });
 
-    return { affected, deletedUsers };
+    return { affected, deletedUsers, deletedIds };
   }
 
   /**
