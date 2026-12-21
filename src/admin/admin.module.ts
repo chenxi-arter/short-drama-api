@@ -1,6 +1,9 @@
 import { Module } from '@nestjs/common';
 import { TypeOrmModule } from '@nestjs/typeorm';
 
+import { DramaReportService } from './drama-report/report.service';
+import { DramaReportController } from './drama-report/report.controller';
+
 // Entities
 import { User } from '../user/entity/user.entity';
 import { Banner } from '../video/entity/banner.entity';
@@ -70,6 +73,7 @@ import { GuestRetentionService } from './services/guest-retention.service';
     ])
   ],
   controllers: [
+    DramaReportController,
     AdminAuthController,
     AdminUsersController,
     AdminBannersController,
@@ -85,6 +89,7 @@ import { GuestRetentionService } from './services/guest-retention.service';
     TestIngestController,
   ],
   providers: [
+    DramaReportService,
     AnalyticsService,
     WatchLogService,
     WatchLogsCleanupService,

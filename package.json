@@ -7,6 +7,7 @@
   "license": "UNLICENSED",
   "scripts": {
     "build": "nest build",
+    "report:check": "node -r ts-node/register scripts/check-drama-report.ts",
     "build:client": "nest build && cp dist/src/main.client.js dist/client.js || true",
     "build:admin": "nest build && cp dist/src/main.admin.js dist/admin.js || true",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
