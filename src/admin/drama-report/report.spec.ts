@@ -1,3 +1,6 @@
+import { promises as dnsPromises, type LookupAddress } from 'node:dns';
+import * as receiver from './receiver';
+import { manualBase, isPublicAddress, resolveReceiver } from './receiver';
 import { createClient, RedisClientType } from 'redis';
 import { ReportLog } from './report-log';
 import { ScanCache } from './scan-cache';
@@ -9,6 +12,7 @@ import { readFileSync } from 'node:fs';
 import { DramaReportService } from './report.service';
 import { DramaReportController } from './report.controller';
 import {
+  automaticPlan,
   connection,
   configuration,
   Pending,
@@ -18,6 +22,9 @@ import {
 import { Remote } from './remote';
 import { prepare, Series } from './source';
 
+const dns: {
+  lookup: (host: string, options: { all: true }) => Promise<LookupAddress[]>;
+} = dnsPromises;
 const env = {
   APP_PROCESS_ROLE: 'admin',
   DRAMA_REPORT_SETTINGS_KEY: randomBytes(32).toString('base64'),
@@ -27,11 +34,9 @@ const env = {
   REMOTE_LANGUAGE_MAP: '{}',
   REMOTE_LANGUAGE: 'zh',
   DRAMA_REPORT_MEDIA_HOSTS: 'img.test,v.test,test',
-  DRAMA_REPORT_ENABLED: 'true',
   DRAMA_REPORT_SCOPE: 'all',
   REMOTE_API_BASE: 'https://mock.invalid/api',
-  REMOTE_SOURCE_SITE: 'test',
-  REMOTE_CONTENT_TYPE: '1',
+  REMOTE_CONTENT_TYPE_MAP: '{}',
   REMOTE_TRAILER_EPISODE_NUM: '1',
   REMOTE_PRICE_PER_EPISODE: '2',
   REMOTE_TRIAL_ENABLED: '1',
@@ -121,20 +126,81 @@ afterAll(() => {
 afterEach(() => jest.restoreAllMocks());
 const json = (data: unknown, code = 0) => Response.json({ code, data });
 
-it('普通管理员无法读取、修改或测试上报设置', () => {
-  const controller = new DramaReportController({} as DramaReportService);
+it('手填地址只接受规范的公网 HTTPS 地址', () => {
+  expect(manualBase(' https://API.example.com:443/admin/api/v1/ ')).toBe(
+    'https://api.example.com/admin/api/v1',
+  );
+  for (const url of [
+    'http://api.example.com',
+    'https://localhost',
+    'https://[::1]',
+    'https://127.1',
+    'https://0x7f000001',
+    'https://example.local',
+    'https://instance.internal',
+    'https://url.example.com:8000',
+    'https://name@api.example.com',
+    'https://api.example.com/?key=test',
+    'https://api.example.com/#fragment',
+    'https://api.example.com/../v1',
+  ])
+    expect(() => manualBase(url)).toThrow('只允许');
+  for (const ip of [
+    '::1',
+    '::ffff:10.0.0.1',
+    'fe80::1',
+    'fc00::1',
+    '169.254.169.254',
+    '10.0.0.1',
+    '127.0.0.1',
+    '172.16.0.1',
+    '192.168.0.1',
+    '100.64.0.1',
+    '224.1.0.1',
+  ])
+    expect(isPublicAddress(ip)).toBe(false);
+  expect(isPublicAddress('2606:4700:4700::1111')).toBe(true);
+});
+it('域名混合返回公网和内网地址时拒绝连接', async () => {
+  jest.spyOn(dns, 'lookup').mockResolvedValue([
+    { address: '1.1.1.1', family: 4 },
+    { address: '127.0.0.1', family: 4 },
+  ]);
+  await expect(resolveReceiver('api.example.com')).rejects.toThrow('非公网');
+});
+it('普通管理员可管理上报设置、测试连接、重试和解除阻断，未登录时拒绝操作', async () => {
+  const reports = {
+    getSettings: jest.fn(),
+    saveSettings: jest.fn(),
+    testSettings: jest.fn(),
+    retry: jest.fn(),
+    resume: jest.fn(),
+  };
+  const controller = new DramaReportController(
+    reports as unknown as DramaReportService,
+  );
   const req = { admin: { role: 'admin', id: 2 } };
-  expect(() => controller.settings(req)).toThrow('超级管理员');
-  expect(() =>
-    controller.update(req, {
-      base: '',
-      revision: 0,
-      paused: false,
-      dailyLimit: 1,
-      intervalSeconds: 0,
-    }),
-  ).toThrow('超级管理员');
-  expect(() => controller.test(req)).toThrow('超级管理员');
+  const input = {
+    base: 'new',
+    token: 'test-only',
+    revision: 1,
+    paused: false,
+  };
+  expect(() => controller.settings({})).toThrow('请先登录');
+  expect(() => controller.update({}, input)).toThrow('请先登录');
+  expect(() => controller.test({})).toThrow('请先登录');
+  expect(() => controller.retry({}, 1)).toThrow('请先登录');
+  expect(() => controller.resume({})).toThrow('请先登录');
+  await controller.settings(req);
+  await controller.update(req, input);
+  await controller.test(req);
+  await controller.retry(req, 1);
+  await controller.resume(req);
+  expect(reports.getSettings).toHaveBeenCalledTimes(1);
+  expect(reports.saveSettings).toHaveBeenCalledWith(input, 2);
+  expect(reports.testSettings).toHaveBeenCalledTimes(1);
+  expect(reports.retry).toHaveBeenCalledWith(1);
+  expect(reports.resume).toHaveBeenCalledTimes(1);
 });
 
 it('拒绝 HTTP 200 下的业务错误和鉴权失败', async () => {
@@ -169,6 +235,73 @@ it('读完所有候选页，拒绝异常空页', async () => {
   mock.mockResolvedValueOnce(json({ list: [], page: 1, total_num: 4 }));
   await expect(api.list('/drama/list', {})).rejects.toThrow();
 });
+it('采集分类固定使用 xiguashort，业务分类名称和翻译标识使用 xg. 前缀', async () => {
+  jest.replaceProperty(process, 'env', {
+    ...process.env,
+    REMOTE_SOURCE_SITE: 'old',
+  });
+  const fields = { name: '漫剧', source_site: 'xiguashort' };
+  const source = { id: 4, ...fields };
+  const list = (rows: unknown[]) =>
+    json({ list: rows, total_num: rows.length });
+  const mock = jest
+    .spyOn(global, 'fetch')
+    .mockResolvedValueOnce(
+      list([
+        { ...source, id: 1, source_site: 'old' },
+        { ...source, id: 2, name: '热门漫剧' },
+      ]),
+    )
+    .mockResolvedValueOnce(json(source))
+    .mockResolvedValueOnce(list([source]))
+    .mockResolvedValueOnce(list([{ id: 3, name: fields.name }]))
+    .mockResolvedValueOnce(json(null))
+    .mockResolvedValueOnce(list([{ id: 5, name: 'xg.漫剧' }]))
+    .mockResolvedValueOnce(json([{ id: source.id }]));
+  const api = new Remote(configuration(connection('test-only')));
+  await expect(api.category(fields.name)).resolves.toEqual({
+    sourceId: 4,
+    categoryId: 5,
+  });
+  const calls = mock.mock.calls.slice(0, 6).map(([input, options]) => {
+    if (!(input instanceof URL)) throw new Error('缺少请求地址');
+    return [
+      options?.method,
+      input.pathname,
+      typeof options?.body === 'string'
+        ? (JSON.parse(options.body) as unknown)
+        : Object.fromEntries(input.searchParams),
+    ];
+  });
+  const page = { page: '1', page_size: '200' };
+  const sourceLookup = [
+    'GET',
+    '/api/drama-source-category/list',
+    { ...fields, ...page },
+  ];
+  const businessLookup = [
+    'GET',
+    '/api/drama-category/list',
+    { name: 'xg.漫剧', ...page },
+  ];
+  expect(calls).toEqual([
+    sourceLookup,
+    ['POST', '/api/drama-source-category/create', fields],
+    sourceLookup,
+    businessLookup,
+    [
+      'POST',
+      '/api/drama-category/create',
+      {
+        name: 'xg.漫剧',
+        translation_flag: 'xg.漫剧',
+        sort: 0,
+        status: 1,
+      },
+    ],
+    businessLookup,
+  ]);
+});
 it('按正式服名称复用标签，重名、缺失和错误映射阻断建档', async () => {
   const mock = jest.spyOn(global, 'fetch').mockResolvedValue(
     json({
@@ -188,6 +321,58 @@ it('按正式服名称复用标签，重名、缺失和错误映射阻断建档'
   expect(mock).toHaveBeenCalledTimes(1);
   expect(mock.mock.calls[0][1]?.body).toBe(JSON.stringify({ field: 'tags' }));
 });
+it('同一批剧按本地分类名称上报，未知分类不默认当成短剧', () => {
+  const rules = configuration(connection('test-only')).rules;
+  const series = {
+    completed: 1,
+    title: '测试',
+    coverUrl: 'https://img.test/1',
+    tags: [],
+    videos: [
+      { id: 1, episodeNumber: 1, cdn_url: 'https://v.test/1', isVertical: 0 },
+    ],
+  } as unknown as Series;
+  for (const [categoryName, type] of Object.entries({
+    短剧: 1,
+    微短剧: 1,
+    漫剧: 2,
+    电视剧: 3,
+    长剧: 3,
+    电影: 4,
+  })) {
+    expect(
+      prepare({ ...series, categoryName }, 'k', rules).drama.content_type,
+    ).toBe(type);
+  }
+  for (const categoryName of ['综艺', '喜剧', 'constructor']) {
+    expect(() => prepare({ ...series, categoryName }, 'k', rules)).toThrow(
+      '无法确定内容类型',
+    );
+  }
+  try {
+    process.env.REMOTE_CONTENT_TYPE_MAP = '{"国产剧":3}';
+    const mapped = configuration(connection('test-only')).rules;
+    expect(
+      prepare({ ...series, categoryName: ' 国产剧 ' }, 'k', mapped).drama
+        .content_type,
+    ).toBe(3);
+    for (const invalid of [
+      '{"电视剧":1}',
+      '{"国产剧":0}',
+      '[]',
+      'null',
+      '{"国产剧":"3"}',
+    ]) {
+      process.env.REMOTE_CONTENT_TYPE_MAP = invalid;
+      expect(() => configuration(connection('test-only'))).toThrow(
+        'REMOTE_CONTENT_TYPE_MAP',
+      );
+    }
+  } finally {
+    process.env.REMOTE_CONTENT_TYPE_MAP = '{}';
+  }
+});
+
 it.each([1, 2, 80, 201])(
   '按实际末集号覆盖 %i 集，忽略旧收费配置和重复清晰度',
   (count) => {
@@ -204,7 +389,7 @@ it.each([1, 2, 80, 201])(
       completed: 1,
       totalEpisodes: count,
       title: '剧',
-      categoryName: '喜剧',
+      categoryName: '短剧',
       coverUrl: 'https://img.test/1',
       tags: [],
       videos: [...videos, { ...videos[0], quality: '1080p' }].reverse(),
@@ -237,7 +422,7 @@ it('本地缺集或集号重复时阻止创建', () => {
   const s = {
     completed: 1,
     title: '剧',
-    categoryName: '喜剧',
+    categoryName: '短剧',
     coverUrl: 'https://img.test/1',
     videos: [{ id: 1, episodeNumber: 2, cdn_url: 'https://v.test/1' }],
   } as Series;
@@ -268,23 +453,26 @@ it.each([
   ).toThrow('允许外发');
 });
 
-it('仅 admin 进程启用，关闭后不读数据库或发请求', async () => {
-  const db = { createQueryRunner: jest.fn() };
+it('未配置令牌时只读设置，客户端进程不启动任务', async () => {
+  const runner = {
+    query: jest.fn().mockResolvedValue([{ token_cipher: null, target: null }]),
+    release: jest.fn(),
+  };
+  const db = { createQueryRunner: jest.fn().mockReturnValue(runner) };
   const service = new DramaReportService(db as unknown as DataSource);
   const fetch = jest.spyOn(global, 'fetch').mockRejectedValue(new Error());
-  try {
-    process.env.DRAMA_REPORT_ENABLED = 'false';
-    await service.scan();
-    await service.send();
-    process.env.DRAMA_REPORT_ENABLED = 'true';
-    process.env.APP_PROCESS_ROLE = 'client';
-    await service.scan();
-    await service.send();
-    expect(db.createQueryRunner).not.toHaveBeenCalled();
-    expect(fetch).not.toHaveBeenCalled();
-  } finally {
-    Object.assign(process.env, env);
-  }
+  await service.scan();
+  await service.send();
+  expect(runner.query).toHaveBeenCalledTimes(2);
+  expect(runner.release).toHaveBeenCalledTimes(2);
+  jest.replaceProperty(process, 'env', {
+    ...process.env,
+    APP_PROCESS_ROLE: 'client',
+  });
+  await service.scan();
+  await service.send();
+  expect(db.createQueryRunner).toHaveBeenCalledTimes(2);
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it('按北京时间每天四轮扫描，错过整点等待下个时段', () => {
@@ -386,8 +574,12 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       );
       for (const stmt of settingsSql.split(';').filter((v) => v.trim()))
         await db.query(stmt);
-      await db.query(
-        'UPDATE drama_report_settings SET interval_seconds=0,daily_limit=1',
+      // 缩短重试测试的等待时间，后面还原实际参数并验证 30 部配额。
+      const limit = jest.replaceProperty(automaticPlan, 'dailyLimit', 1);
+      const interval = jest.replaceProperty(
+        automaticPlan,
+        'intervalSeconds',
+        0,
       );
       await db.query('CREATE TABLE categories(id INT,name TEXT)');
       await db.query(
@@ -405,7 +597,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       await db.query(
         'CREATE TABLE episode_urls(id INT,episode_id INT,quality TEXT,cdn_url TEXT,origin_url TEXT,oss_url TEXT,subtitle_url TEXT)',
       );
-      await db.query("INSERT INTO categories VALUES(1,'喜剧')");
+      await db.query("INSERT INTO categories VALUES(1,'短剧')");
       await db.query(
         "INSERT INTO series VALUES(1,NULL,'测试','简介','https://img.test/c',2,1,1,NULL,NULL,NULL,NULL,1,NULL)",
       );
@@ -448,8 +640,6 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       const initial = {
         base: defaults.base,
         revision: 0,
-        dailyLimit: 1,
-        intervalSeconds: 0,
         paused: false,
       };
       const privateToken = 'new-test-token';
@@ -463,8 +653,9 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       expect(
         JSON.stringify(await db.query('SELECT * FROM drama_report_settings')),
       ).not.toMatch(/new-test-token|mock.invalid/);
+      expect(savedSettings.base).toBe('https://mock.invalid/api');
       expect(JSON.stringify(savedSettings)).not.toMatch(
-        /new-test-token|mock.invalid|cipher/i,
+        /new-test-token|cipher/i,
       );
       expect(() =>
         credentials({ ...stored, base: 'https://other.invalid/api' }),
@@ -533,14 +724,14 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             case '/drama-source-category/list':
               return list(
                 sourceExists
-                  ? [{ id: 4, source_site: 'test', name: '喜剧' }]
+                  ? [{ id: 4, source_site: 'xiguashort', name: '短剧' }]
                   : [],
               );
             case '/drama-source-category/create':
               sourceExists = true;
-              return json({ id: 4, source_site: 'test', name: '喜剧' });
+              return json({ id: 4, source_site: 'xiguashort', name: '短剧' });
             case '/drama-category/list':
-              return list(businessExists ? [{ id: 5, name: '喜剧' }] : []);
+              return list(businessExists ? [{ id: 5, name: 'xg.短剧' }] : []);
             case '/drama-category/create':
               businessExists = true;
               return json(null);
@@ -816,7 +1007,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       await db.query("UPDATE categories SET name='新分类' WHERE id=1");
       await scan();
       expect((await status()).counts).toEqual({ queued: 1 });
-      await db.query("UPDATE categories SET name='喜剧' WHERE id=1");
+      await db.query("UPDATE categories SET name='短剧' WHERE id=1");
       await service.send();
       expect((await status()).counts).toEqual({ success: 1 });
 
@@ -838,8 +1029,10 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       const qr = db.createQueryRunner();
       try {
         expect(await reserve(qr, stored, 2)).toBe(false);
+        limit.replaceValue(2);
+        interval.replaceValue(3600);
         const raised = await service.saveSettings(
-          { ...initial, revision: 1, dailyLimit: 2, intervalSeconds: 3600 },
+          { ...initial, revision: 1 },
           1,
         );
         expect(raised.tokenConfigured).toBe(true);
@@ -891,6 +1084,225 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
         expect(credentials(await settings(db)).token).toBe(
           'another-test-token',
         );
+
+        const raw = 'https://receiver.example.com/admin/api/v1';
+        const manual = {
+          ...initial,
+          base: raw + '/',
+          token: 'manual-test-only',
+          revision: 3,
+        };
+        const resolve = jest
+          .spyOn(dns, 'lookup')
+          .mockResolvedValue([{ address: '1.1.1.1', family: 4 }]);
+        try {
+          await expect(service.saveSettings(manual, 1)).rejects.toThrow(
+            '允许列表',
+          );
+          process.env.REMOTE_API_BASE = '';
+          process.env.DRAMA_REPORT_ALLOWED_BASES = '';
+          await db.query(
+            'UPDATE drama_report_settings SET target=NULL,token_cipher=NULL WHERE id=1',
+          );
+          process.env.DRAMA_REPORT_SETTINGS_KEY = 'invalid';
+          expect(await service.getSettings()).toMatchObject({
+            manualEntry: true,
+            base: '',
+            allowedBases: [],
+            keyConfigured: false,
+          });
+          await expect(service.saveSettings(manual, 1)).rejects.toThrow('密钥');
+          process.env.DRAMA_REPORT_SETTINGS_KEY = env.DRAMA_REPORT_SETTINGS_KEY;
+          await expect(
+            service.saveSettings({ ...manual, token: undefined }, 1),
+          ).rejects.toThrow('令牌');
+          expect(resolve).not.toHaveBeenCalled();
+          const controller = new DramaReportController(service);
+          const admin = { admin: { role: 'admin', id: 2 } };
+          const masked = await controller.update(admin, manual);
+          expect(masked.paused).toBe(true);
+          expect(masked.base).toBe(raw);
+          expect(JSON.stringify(masked)).not.toMatch(/manual-test-only/);
+          expect(
+            JSON.stringify(await db.query('SELECT * FROM drama_report_settings')),
+          ).not.toMatch(/receiver.example.com|manual-test-only/);
+          const restored = await settings(db);
+          expect(credentials(restored)).toMatchObject({
+            base: raw,
+            token: manual.token,
+            manual: true,
+          });
+          expect(configuration(credentials(restored)).manual).toBe(true);
+          expect(() =>
+            credentials({ ...restored, target: '0'.repeat(64) }),
+          ).toThrow();
+          resolve.mockResolvedValue([{ address: '127.0.0.1', family: 4 }]);
+          await expect(service.testSettings()).rejects.toThrow('连接失败');
+          expect(resolve).toHaveBeenCalledTimes(2);
+          await expect(
+            service.saveSettings(
+              { ...manual, base: 'https://other.example.com', revision: 4 },
+              1,
+            ),
+          ).rejects.toThrow('非公网');
+          const kept = await controller.update(admin, {
+            ...initial,
+            base: masked.base,
+            revision: 4,
+            paused: false,
+          });
+          expect(kept.paused).toBe(false);
+          expect(credentials(await settings(db)).token).toBe(manual.token);
+          await expect(
+            service.saveSettings(
+              { ...initial, base: 'https://other.example.com', revision: 5 },
+              1,
+            ),
+          ).rejects.toThrow('令牌');
+          resolve.mockResolvedValue([{ address: '1.1.1.1', family: 4 }]);
+          const rotated = await controller.update(admin, {
+            ...initial,
+            base: kept.base,
+            token: 'rotated-test-only',
+            revision: kept.revision,
+          });
+          expect(rotated).toMatchObject({
+            paused: false,
+            dailyLimit: kept.dailyLimit,
+            intervalSeconds: kept.intervalSeconds,
+          });
+          expect(credentials(await settings(db)).token).toBe(
+            'rotated-test-only',
+          );
+          expect(JSON.stringify(await controller.settings(admin))).not.toContain(
+            'rotated-test-only',
+          );
+          expect((await controller.settings(admin)).base).toBe(raw);
+          await expect(
+            controller.update(admin, {
+              ...initial,
+              base: kept.base,
+              token: manual.token,
+              revision: kept.revision,
+            }),
+          ).rejects.toThrow('设置已变更');
+          process.env.DRAMA_REPORT_ALLOWED_BASES =
+            env.DRAMA_REPORT_ALLOWED_BASES;
+          const restricted = await settings(db);
+          expect(() => credentials(restricted)).toThrow('允许列表');
+
+          // 新部署只需要应用本身已使用的密钥，不提供任何上报环境变量。
+          limit.restore();
+          interval.restore();
+          const clean: NodeJS.ProcessEnv = {
+            ...process.env,
+            APP_SECRET: randomBytes(32).toString('hex'),
+          };
+          for (const key of Object.keys(clean))
+            if (/^(DRAMA_REPORT_|REMOTE_)/.test(key)) delete clean[key];
+          clean.R2_PUBLIC_BASE_URL = 'https://static.656932.com/assets';
+          jest.replaceProperty(process, 'env', clean);
+          await db.query(
+            'UPDATE drama_report_settings SET target=NULL,token_cipher=NULL,revision=0,paused=0 WHERE id=1',
+          );
+          expect(await controller.settings(admin)).toMatchObject({
+            enabled: false,
+            scope: 'all',
+            mediaHosts: ['static.656932.com'],
+            dailyLimit: 30,
+            intervalSeconds: 60,
+            keyConfigured: true,
+            tokenConfigured: false,
+            allowedBases: [],
+          });
+          const setup = await controller.update(admin, {
+            ...manual,
+            revision: 0,
+          });
+          expect(setup).toMatchObject({
+            enabled: true,
+            paused: true,
+            tokenConfigured: true,
+          });
+          const worker = new DramaReportService(db);
+          // 使用同一模拟平台验证手动填写地址的完整流程，不访问实际接收方。
+          const http = jest
+            .spyOn(receiver, 'publicRequest')
+            .mockImplementation((url, init) =>
+              fetch(new URL(url.href.replace(raw, env.REMOTE_API_BASE)), init),
+            );
+          await expect(worker.testSettings()).resolves.toEqual({
+            languages: 1,
+            tags: 1,
+          });
+          expect(http).toHaveBeenCalledTimes(2);
+          await db.query('UPDATE series SET is_active=0 WHERE id<>1');
+          await db.query(
+            "UPDATE series SET cover_url='https://static.656932.com/cover.jpg' WHERE id=1",
+          );
+          await db.query(
+            "UPDATE episode_urls SET cdn_url=CONCAT('https://static.656932.com/',id,'.m3u8') WHERE id IN (1,2)",
+          );
+          await worker.scan();
+          await worker.send();
+          expect(http).toHaveBeenCalledTimes(2);
+          const configured = await controller.update(admin, {
+            base: setup.base,
+            revision: setup.revision,
+            paused: false,
+          });
+          const policy = await settings(db);
+          expect(configuration(credentials(policy))).toMatchObject({
+            base: raw,
+            scope: 'all',
+            token: manual.token,
+            rules: { mediaHosts: ['static.656932.com'] },
+          });
+          saved.clear();
+          draft = undefined as unknown as MockBody;
+          await worker.send();
+          expect(await worker.status(1, '', 0)).toMatchObject({
+            enabled: true,
+            scope: 'all',
+            warning: '',
+            counts: { success: 1 },
+            quota: {
+              used: 1,
+              dailyLimit: 30,
+              intervalSeconds: 60,
+              paused: false,
+            },
+          });
+          expect(saved.size).toBe(2);
+          expect(await reserve(qr, policy, 2)).toBe(false);
+          const advanceMinute = () =>
+            db.query(
+              'UPDATE drama_report_daily SET started_utc=UTC_TIMESTAMP()-INTERVAL 61 SECOND WHERE target=?',
+              [policy.target],
+            );
+          for (let id = 2; id <= 30; id++) {
+            await advanceMinute();
+            expect(await reserve(qr, policy, id)).toBe(true);
+          }
+          await advanceMinute();
+          expect(await reserve(qr, policy, 31)).toBe(false);
+          expect(await reserve(qr, policy, 1)).toBe(true);
+          expect((await usage(qr, policy)).used).toBe(30);
+          await db.query(
+            'UPDATE drama_report_daily SET report_day=report_day-INTERVAL 1 DAY,started_utc=UTC_TIMESTAMP()-INTERVAL 1 DAY WHERE target=?',
+            [policy.target],
+          );
+          expect(await reserve(qr, policy, 31)).toBe(true);
+          expect((await usage(qr, policy)).used).toBe(1);
+          await controller.update(admin, {
+            base: setup.base,
+            revision: configured.revision,
+            paused: true,
+          });
+          expect(await reserve(qr, policy, 32)).toBe(false);
+        } finally {
+          Object.assign(process.env, env);
+        }
       } finally {
         await qr.release();
       }

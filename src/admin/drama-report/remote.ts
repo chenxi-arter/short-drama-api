@@ -1,3 +1,4 @@
+import { publicRequest } from './receiver';
 import { Config, Pending, RemoteFailure, StopBatch } from './config';
 
 export type RemoteRow = Record<string, unknown> & {
@@ -27,6 +28,7 @@ export class Remote {
   constructor(
     private readonly config: Pick<Config, 'base' | 'token'> & {
       rules?: Config['rules'];
+      manual?: boolean;
     },
   ) {}
   async call<T = RemoteRow>(
@@ -39,7 +41,8 @@ export class Remote {
       url.searchParams.set(key, String(v));
     const method = body ? 'POST' : 'GET';
     const token = this.config.token;
-    const response = await fetch(url, {
+    const send = this.config.manual ? publicRequest : fetch;
+    const response = await send(url, {
       method,
       redirect: 'error',
       signal: AbortSignal.timeout(20000),
@@ -178,17 +181,22 @@ export class Remote {
   }
 
   async category(name: string) {
-    const site = this.config.rules?.site;
-    if (!site) throw new Pending('请配置来源站点');
+    if (!this.config.rules) throw new Pending('缺少上报规则');
+    const { site, businessCategoryPrefix } = this.config.rules;
+    const businessName = name.startsWith(businessCategoryPrefix)
+      ? name
+      : businessCategoryPrefix + name;
+    if (name.length > 50 || businessName.length > 50)
+      throw new Pending('分类名称超过 50 字');
     const ensure = async (source: boolean) => {
       const path = source ? '/drama-source-category' : '/drama-category';
       const fields: Record<string, string> = source
         ? { name, source_site: site }
-        : { name };
+        : { name: businessName };
       const lookup = async () => {
         const rows = (await this.list(path + '/list', fields)).filter(
           (row) =>
-            row.name?.trim() === name &&
+            row.name?.trim() === fields.name &&
             (!source || row.source_site?.trim().toLowerCase() === site),
         );
         if (rows.length > 1) throw new Pending('分类存在多个精确匹配');
@@ -198,7 +206,9 @@ export class Remote {
       if (!row) {
         await this.call(
           path + '/create',
-          source ? fields : { name, translation_flag: '', sort: 0, status: 1 },
+          source
+            ? fields
+            : { ...fields, translation_flag: businessName, sort: 0, status: 1 },
         );
         row = await lookup();
       }

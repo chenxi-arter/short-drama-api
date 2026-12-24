@@ -8,15 +8,42 @@ export class CategoryGap extends Pending {}
 export const digest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+// 联调阶段统一限额，不依赖上报专用环境变量或数据库新增列。
+export const automaticPlan = { dailyLimit: 30, intervalSeconds: 60 };
+
+export function reportMediaHosts() {
+  const configured = process.env.DRAMA_REPORT_MEDIA_HOSTS?.trim();
+  if (configured)
+    return [
+      ...new Set(
+        configured
+          .toLowerCase()
+          .split(/[,，\s]+/)
+          .filter(Boolean),
+      ),
+    ];
+  const publicBase = process.env.R2_PUBLIC_BASE_URL?.trim();
+  if (!publicBase) return [];
+  try {
+    const url = new URL(publicBase);
+    if (
+      ['https:', 'http:'].includes(url.protocol) &&
+      !url.username &&
+      !url.password
+    )
+      return [url.host];
+  } catch {
+    // 无效配置不放宽素材外发范围。
+  }
+  return [];
+}
+
 export function destination() {
   const base = (process.env.REMOTE_API_BASE || '').trim().replace(/\/+$/, '');
   return {
     base,
     target: digest(base),
-    scope: process.env.DRAMA_REPORT_SCOPE || '',
-    enabled:
-      process.env.APP_PROCESS_ROLE === 'admin' &&
-      process.env.DRAMA_REPORT_ENABLED === 'true',
+    scope: process.env.DRAMA_REPORT_SCOPE?.trim() || 'all',
   };
 }
 
@@ -35,32 +62,66 @@ export function connection(token: string) {
   if (!token) throw new Error('缺少令牌');
   return { base, target, scope, token };
 }
-export function configuration(current: ReturnType<typeof connection>) {
+export function configuration(
+  current: ReturnType<typeof connection> & { manual?: boolean },
+) {
   const { base, target, scope, token } = current;
   const env = process.env;
   if (
     scope !== 'all' &&
     !(/^[1-9]\d*$/.test(scope) && Number.isSafeInteger(+scope))
   )
-    throw new Error('请设置 DRAMA_REPORT_SCOPE 为本地系列 ID 或 all');
-  const site = env.REMOTE_SOURCE_SITE?.trim().toLowerCase();
-  if (!site || site.length > 32) throw new Error('请配置 REMOTE_SOURCE_SITE');
+    throw new Error('请检查原有上报范围配置');
   const updatePath = env.REMOTE_DRAMA_UPDATE_PATH || '';
   if (
     updatePath &&
     (!/^\/drama\/[\w-]+$/.test(updatePath) || updatePath === '/drama/create')
   )
     throw new Error('主剧更新路径无效');
-  const num = (name: string, min: number, max = 2147483647) => {
-    const raw = env['REMOTE_' + name]?.trim();
-    if (!raw || !/^\d+$/.test(raw) || +raw < min || +raw > max)
-      throw new Error('请检查 REMOTE_' + name);
-    return +raw;
+  // 本地 category_id 与接收方的 content_type 是两套编号。逐剧按分类名称匹配。
+  const extraTypes: unknown = JSON.parse(
+    env.REMOTE_CONTENT_TYPE_MAP?.trim() || '{}',
+  );
+  if (
+    !extraTypes ||
+    typeof extraTypes !== 'object' ||
+    Array.isArray(extraTypes)
+  )
+    throw new Error(
+      'REMOTE_CONTENT_TYPE_MAP 必须是分类名称到类型编号的 JSON 对象',
+    );
+  const contentTypes: Record<string, number> = {
+    短剧: 1,
+    微短剧: 1,
+    漫剧: 2,
+    电视剧: 3,
+    长剧: 3,
+    电影: 4,
   };
+  for (const [key, value] of Object.entries(
+    extraTypes as Record<string, unknown>,
+  )) {
+    if (
+      !key.trim() ||
+      typeof value !== 'number' ||
+      ![1, 2, 3, 4].includes(value)
+    )
+      throw new Error(
+        '请检查 REMOTE_CONTENT_TYPE_MAP，类型编号应为 1 至 4 的整数',
+      );
+    if (
+      Object.hasOwn(contentTypes, key.trim()) &&
+      contentTypes[key.trim()] !== value
+    )
+      throw new Error('REMOTE_CONTENT_TYPE_MAP 不能覆盖已有分类的类型编号');
+    Object.defineProperty(contentTypes, key.trim(), {
+      value,
+      enumerable: true,
+    });
+  }
   // 全集免费。单集价格必须为正数，试看三项全零会触发对方自动开启。
   const business = {
     source_type: 1,
-    content_type: num('CONTENT_TYPE', 1, 4),
     price_per_episode: 1,
     trial_enabled: 0,
     trial_episode_num: 1,
@@ -89,22 +150,20 @@ export function configuration(current: ReturnType<typeof connection>) {
     Object.values(languages).some((v) => typeof v !== 'string' || !v.trim())
   )
     throw new Error('请检查标签或语言映射');
-  const mediaHosts = (env.DRAMA_REPORT_MEDIA_HOSTS || '')
-    .split(',')
-    .map((v) => v.trim().toLowerCase())
-    .filter(Boolean);
-  if (!mediaHosts.length)
-    throw new Error('请配置允许外发的公开素材域名 DRAMA_REPORT_MEDIA_HOSTS');
+  const mediaHosts = reportMediaHosts();
+  if (!mediaHosts.length) throw new Error('请检查公开素材域名配置');
   const rules = {
     mediaHosts,
+    contentTypes,
     business,
-    site,
+    site: 'xiguashort' as const,
+    businessCategoryPrefix: 'xg.' as const,
     updatePath,
     tags,
     languages,
     language: env.REMOTE_LANGUAGE || 'zh',
     fallback: env.REMOTE_CATEGORY_FALLBACK?.trim() || '',
   };
-  return { base, target, scope, token, rules };
+  return { base, target, scope, token, rules, manual: current.manual };
 }
 export type Config = ReturnType<typeof configuration>;

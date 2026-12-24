@@ -15,7 +15,7 @@ import { AdminJwtAuthGuard } from '../guards/admin-jwt-auth.guard';
 import { DramaReportService } from './report.service';
 
 import type { SettingsInput } from './settings';
-type AdminRequest = { admin?: { role: string; id: number } };
+type AdminRequest = { admin?: { id: number } };
 @UseGuards(AdminJwtAuthGuard)
 @Controller('admin/drama-reports')
 export class DramaReportController {
@@ -23,18 +23,17 @@ export class DramaReportController {
   @Get('settings')
   @Header('Cache-Control', 'no-store')
   settings(@Req() req: AdminRequest) {
-    this.check(req);
+    this.adminId(req);
     return this.reports.getSettings();
   }
   @Post('settings')
   @Header('Cache-Control', 'no-store')
   update(@Req() req: AdminRequest, @Body() body: SettingsInput) {
-    this.check(req);
-    return this.reports.saveSettings(body, req.admin!.id);
+    return this.reports.saveSettings(body, this.adminId(req));
   }
   @Post('settings/test')
   test(@Req() req: AdminRequest) {
-    this.check(req);
+    this.adminId(req);
     return this.reports.testSettings();
   }
   @Get()
@@ -55,16 +54,16 @@ export class DramaReportController {
   }
   @Post(':id/retry')
   retry(@Req() req: AdminRequest, @Param('id', ParseIntPipe) id: number) {
-    this.check(req);
+    this.adminId(req);
     return this.reports.retry(id);
   }
   @Post('resume')
   resume(@Req() req: AdminRequest) {
-    this.check(req);
+    this.adminId(req);
     return this.reports.resume();
   }
-  private check(req: AdminRequest) {
-    if (req.admin?.role !== 'super_admin')
-      throw new ForbiddenException('仅超级管理员可操作');
+  private adminId(req: AdminRequest) {
+    if (!req.admin?.id) throw new ForbiddenException('请先登录管理端');
+    return req.admin.id;
   }
 }

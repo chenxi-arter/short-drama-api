@@ -92,11 +92,14 @@ export class DramaReportService {
     name: string,
     fn: (db: QueryRunner, c: Config, s: Settings) => Promise<void>,
   ) {
-    if (!destination().enabled || this.active.has(name)) return;
+    if (process.env.APP_PROCESS_ROLE !== 'admin' || this.active.has(name))
+      return;
     this.active.add(name);
     const db = this.db.createQueryRunner();
     let lock = '';
     try {
+      const s = await settings(db);
+      if (!s.enabled || (s.paused && name === 'drama-send')) return;
       const key = name + ':' + digest(this.db.options.database).slice(0, 48);
       if (
         !Number(
@@ -111,10 +114,9 @@ export class DramaReportService {
       )
         return;
       lock = key;
-      const s = await settings(db);
-      if (s.paused && name === 'drama-send') return;
       await fn(db, configuration(credentials(s)), s);
     } catch (e) {
+      if ((e as SqlError)?.code === 'ER_NO_SUCH_TABLE' && !lock) return;
       this.logger.error(
         '剧集上报 ' +
           name +
@@ -282,10 +284,10 @@ export class DramaReportService {
   }
 
   async status(pageNo: number, state: string, seriesId: number) {
-    const { enabled, scope } = destination();
+    const { scope } = destination();
     let warning = '';
     const result = {
-      enabled,
+      enabled: false,
       scope,
       warning,
       scan: null,
@@ -296,7 +298,9 @@ export class DramaReportService {
     try {
       const s = await settings(this.db);
       const { target } = s;
-      if (enabled)
+      result.enabled = s.enabled;
+      result.scope = s.scope;
+      if (s.enabled)
         try {
           configuration(credentials(s));
         } catch (error) {
