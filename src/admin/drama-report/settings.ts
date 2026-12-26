@@ -15,7 +15,12 @@ import { assertStrongSecret } from '../../common/utils/security-env.util';
 
 import { manualBase, resolveReceiver } from './receiver';
 import { Db, query, WriteResult } from './query';
+// 复用原 TINYINT 列。旧值 0/1 一律按未授权自动发送处理。
+// 新值在旧服务端也都按暂停读取，回退版本时不会误启动积压队列。
+export const planMode = { on: 2, off: 3 } as const;
 type Row = {
+  daily_limit: number;
+  interval_seconds: number;
   target: string | null;
   token_cipher: string | null;
   paused: number;
@@ -146,13 +151,22 @@ export async function settings(db: Db) {
   const fallback = destination();
   const target = row.target ?? fallback.target;
   const base = storedBase(row, target);
+  const configuredPlan =
+    (row.paused === planMode.on || row.paused === planMode.off) &&
+    row.daily_limit >= 1 &&
+    row.daily_limit <= 30 &&
+    row.interval_seconds >= 60 &&
+    row.interval_seconds <= 86400;
   return {
     base,
     target,
     enabled: !!base && !!row.token_cipher,
     scope: fallback.scope,
-    ...automaticPlan,
-    paused: !!row.paused,
+    dailyLimit: configuredPlan ? row.daily_limit : automaticPlan.dailyLimit,
+    intervalSeconds: configuredPlan
+      ? row.interval_seconds
+      : automaticPlan.intervalSeconds,
+    paused: !configuredPlan || row.paused !== planMode.on,
     revision: row.revision,
     cipher: row.token_cipher,
   };
@@ -266,12 +280,27 @@ export async function changeSettings(
   // 乐观锁防止另一个管理员刚刚更换的地址或密钥被旧表单覆盖。
   const result = await query<WriteResult>(
     db,
-    `UPDATE drama_report_settings SET target=?,token_cipher=?,paused=?,updated_by=?,
-    revision=revision+1 WHERE id=1 AND revision=?`,
-    [target, cipher, changed || input.paused ? 1 : 0, adminId, input.revision],
+    `UPDATE drama_report_settings SET target=?,token_cipher=?,paused=?,daily_limit=?,interval_seconds=?,updated_by=?,
+    revision=revision+1 WHERE id=1 AND revision=?
+    AND (target <=> ? OR NOT EXISTS (
+      SELECT 1 FROM drama_report r WHERE r.target=drama_report_settings.target
+      AND r.state IN ('requested','uploading','auto_uploading')
+    ))`,
+    [
+      target,
+      cipher,
+      changed || old.paused || token ? planMode.off : planMode.on,
+      changed ? automaticPlan.dailyLimit : old.dailyLimit,
+      changed ? automaticPlan.intervalSeconds : old.intervalSeconds,
+      adminId,
+      input.revision,
+      target,
+    ],
   );
   if (!result.affectedRows)
-    throw new ConflictException('设置已变更，请重新打开设置');
+    throw new ConflictException(
+      '设置已变更或正在上传，请在上传结束后重新打开设置',
+    );
   return publicSettings(db);
 }
 
@@ -296,14 +325,24 @@ export async function usage(db: Db, s: Settings) {
 }
 
 // 只由持有发送锁的进程调用，按数据库时钟计算北京时间自然日。
-export async function reserve(db: QueryRunner, s: Settings, id: number) {
+export async function reserve(
+  db: QueryRunner,
+  s: Settings,
+  id: number,
+  automatic = false,
+) {
   await db.startTransaction();
   try {
     const [current] = await query<{ revision: number }[]>(
       db,
       'SELECT revision FROM drama_report_settings WHERE id=1 FOR UPDATE',
     );
-    if (!current || current.revision !== s.revision || s.paused) {
+    // 写入前再次确认配置和自动计划版本。
+    if (
+      !current ||
+      current.revision !== s.revision ||
+      (automatic && s.paused)
+    ) {
       await db.rollbackTransaction();
       return false;
     }

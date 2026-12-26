@@ -102,8 +102,12 @@ export function prepare(s: Series, key: string, r: Config['rules']) {
     : r.businessCategoryPrefix + category;
   if (!category || category.length > 50 || businessName.length > 50)
     throw new Pending('分类缺失或超过 50 字');
-  if (!s.title?.trim() || !allowed(s.coverUrl))
-    throw new Pending('标题为空或封面不在允许外发的公开地址范围内');
+  if (!s.title?.trim()) throw new Pending('标题为空，请补充剧名');
+  if (!s.coverUrl?.trim()) throw new Pending('封面为空，请补充公开封面地址');
+  if (!allowed(s.coverUrl))
+    throw new Pending(
+      '封面不在允许外发的公开地址范围内，请核对素材域名及链接参数',
+    );
   if (!Object.hasOwn(r.contentTypes, category))
     throw new Pending('无法确定内容类型，请核对本剧分类名称');
   const localLanguage = s.languageName?.trim();

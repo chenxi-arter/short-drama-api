@@ -208,12 +208,20 @@ async function enqueue(
   if (fresh.length) {
     // 新剧先建持久队列。不在历史扫描中读取整剧的视频和字幕。
     await db.query(
-      `INSERT INTO drama_report(target,series_id,import_key,fingerprint) VALUES ?`,
+      `INSERT INTO drama_report(target,series_id,import_key,fingerprint) VALUES ? ON DUPLICATE KEY UPDATE series_id=series_id`,
       [fresh.map((r) => [c.target, r.id, randomUUID(), digest(null)])],
     );
   }
   const existing = rows.filter(
-    (r) => r.state && r.state !== 'queued' && r.state !== 'running',
+    (r) =>
+      r.state &&
+      ![
+        'queued',
+        'running',
+        'requested',
+        'uploading',
+        'auto_uploading',
+      ].includes(r.state),
   );
   if (!existing.length) return;
   const cached = await cache.hits(
@@ -241,7 +249,7 @@ async function enqueue(
     }
     await db.query(
       `UPDATE drama_report SET fingerprint=?,state='queued',failures=0,next_try=NOW(),message='检测到变更'
-       WHERE target=? AND series_id=? AND state NOT IN ('running','queued') AND fingerprint=?`,
+       WHERE target=? AND series_id=? AND state NOT IN ('running','queued','requested','uploading','auto_uploading') AND fingerprint=?`,
       [fingerprint, c.target, s.id, old.fingerprint],
     );
   }

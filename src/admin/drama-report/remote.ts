@@ -152,32 +152,27 @@ export class Remote {
     return catalog;
   }
 
-  // 同名时必须配置明确的 ID。绝不把本地筛选项 ID 当作对方标签 ID。
-  async tagIds(names: string[], overrides: Record<string, number>) {
-    if (!names.length) return '';
-    const catalog = await this.tagCatalog();
+  // tag_ids 可空。只复用唯一同名或显式指定的远端 ID，不回填本地筛选项 ID。
+  async resolveTags(names: string[], overrides: Record<string, number>) {
     const ids = new Set<number>();
-    const missing: number[] = [];
-    for (const [index, name] of names.entries()) {
-      const override = Object.hasOwn(overrides, name)
-        ? overrides[name]
-        : undefined;
-      const candidates =
-        override === undefined
-          ? [...catalog].filter(([, n]) => n === name).map(([id]) => id)
-          : catalog.has(override)
-            ? [override]
-            : [];
-      if (candidates.length !== 1) missing.push(index + 1);
-      else ids.add(candidates[0]);
+    let skipped = 0;
+    if (!names.length) return { tagIds: '', skipped };
+    const catalog = await this.tagCatalog();
+    for (const name of names) {
+      if (Object.hasOwn(overrides, name)) {
+        const id = overrides[name];
+        if (!catalog.has(id))
+          throw new Pending(
+            '指定的标签 ID ' + id + ' 不存在，请核对 REMOTE_TAG_MAP 后重试',
+          );
+        ids.add(id);
+        continue;
+      }
+      const matches = [...catalog].filter(([, label]) => label === name);
+      if (matches.length === 1) ids.add(matches[0][0]);
+      else skipped++;
     }
-    if (missing.length)
-      throw new Pending(
-        '第 ' +
-          missing.join('、') +
-          ' 个标签缺失、重名或指定 ID 无效，请核对标签映射后重试',
-      );
-    return [...ids].join(',');
+    return { tagIds: [...ids].join(','), skipped };
   }
 
   async category(name: string) {

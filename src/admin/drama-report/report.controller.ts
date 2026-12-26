@@ -14,6 +14,7 @@ import {
 import { AdminJwtAuthGuard } from '../guards/admin-jwt-auth.guard';
 import { DramaReportService } from './report.service';
 
+import type { PlanInput } from './automatic';
 import type { SettingsInput } from './settings';
 type AdminRequest = { admin?: { id: number } };
 @UseGuards(AdminJwtAuthGuard)
@@ -36,6 +37,16 @@ export class DramaReportController {
     this.adminId(req);
     return this.reports.testSettings();
   }
+  @Get('automatic')
+  @Header('Cache-Control', 'no-store')
+  automatic(@Req() req: AdminRequest) {
+    this.adminId(req);
+    return this.reports.automatic();
+  }
+  @Post('automatic')
+  changePlan(@Req() req: AdminRequest, @Body() input: PlanInput) {
+    return this.reports.changePlan(input, this.adminId(req));
+  }
   @Get()
   list(
     @Query('page') page: string,
@@ -52,15 +63,17 @@ export class DramaReportController {
   history(@Param('id', ParseIntPipe) id: number) {
     return this.reports.history(id);
   }
-  @Post(':id/retry')
-  retry(@Req() req: AdminRequest, @Param('id', ParseIntPipe) id: number) {
+  @Post(':id/upload')
+  async upload(
+    @Req() req: AdminRequest,
+    @Param('id', ParseIntPipe) id: number,
+    @Body('revision') revision: number,
+  ) {
     this.adminId(req);
-    return this.reports.retry(id);
-  }
-  @Post('resume')
-  resume(@Req() req: AdminRequest) {
-    this.adminId(req);
-    return this.reports.resume();
+    const result = await this.reports.upload(id, revision);
+    // 请求只等待持久化，分集上传在后台继续，定时器负责进程中断恢复。
+    void this.reports.send();
+    return result;
   }
   private adminId(req: AdminRequest) {
     if (!req.admin?.id) throw new ForbiddenException('请先登录管理端');

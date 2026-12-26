@@ -45,7 +45,7 @@ function verifyCategory(detail: Row, categoryId: number, sourceId: number) {
     !ids(detail?.source_category_ids).includes(sourceId)
   )
     throw new CategoryGap(
-      '对方详情未确认业务分类和采集分类归属，已暂停批量上报',
+      '对方详情未确认业务分类和采集分类归属，请核实该剧的采集分类后重试',
     );
 }
 
@@ -310,12 +310,15 @@ export async function sync(
   cp: Checkpoint,
 ) {
   const { episodes, category } = p;
-  const drama = { ...p.drama, tag_ids: await api.tagIds(p.tags, r.tags) };
+  const { tagIds, skipped } = await api.resolveTags(p.tags, r.tags);
+  const drama = { ...p.drama, tag_ids: tagIds };
   const translation = drama.translations[0];
   if (!(await api.languages()).has(translation.language))
     throw new Pending('对方不支持语言 ' + translation.language);
   // 本地校验、标签与语言匹配通过之后，在第一笔可能写入的操作前计数。
   if (!(await cp.admit())) throw new DeferredReport();
+  const tagNote = skipped ? '已跳过 ' + skipped + ' 个缺失或重名的标签' : '';
+  if (tagNote) await cp.log('tags', tagNote);
   const { sourceId, categoryId } = await api.category(category);
   await cp.save({ source_category_id: sourceId, category_id: categoryId });
   const body = { ...drama, category_ids: String(categoryId) };
@@ -415,6 +418,7 @@ export async function sync(
     episodes.filter((e) => e.subtitles.length).length +
     ' 集，本次写入 ' +
     written +
-    ' 集'
+    ' 集' +
+    (tagNote ? '，' + tagNote : '')
   );
 }

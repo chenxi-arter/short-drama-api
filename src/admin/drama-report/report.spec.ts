@@ -168,13 +168,13 @@ it('域名混合返回公网和内网地址时拒绝连接', async () => {
   ]);
   await expect(resolveReceiver('api.example.com')).rejects.toThrow('非公网');
 });
-it('普通管理员可管理上报设置、测试连接、重试和解除阻断，未登录时拒绝操作', async () => {
+it('普通管理员可管理上报设置、测试连接和单剧上传，未登录时拒绝操作', async () => {
   const reports = {
     getSettings: jest.fn(),
     saveSettings: jest.fn(),
     testSettings: jest.fn(),
-    retry: jest.fn(),
-    resume: jest.fn(),
+    upload: jest.fn(),
+    send: jest.fn(),
   };
   const controller = new DramaReportController(
     reports as unknown as DramaReportService,
@@ -187,20 +187,25 @@ it('普通管理员可管理上报设置、测试连接、重试和解除阻断�
     paused: false,
   };
   expect(() => controller.settings({})).toThrow('请先登录');
+  expect(() => controller.automatic({})).toThrow('请先登录');
+  expect(() =>
+    controller.changePlan(
+      {},
+      { enabled: true, dailyLimit: 2, intervalSeconds: 60, revision: 0 },
+    ),
+  ).toThrow('请先登录');
   expect(() => controller.update({}, input)).toThrow('请先登录');
   expect(() => controller.test({})).toThrow('请先登录');
-  expect(() => controller.retry({}, 1)).toThrow('请先登录');
-  expect(() => controller.resume({})).toThrow('请先登录');
+  await expect(controller.upload({}, 1, 1)).rejects.toThrow('请先登录');
   await controller.settings(req);
   await controller.update(req, input);
   await controller.test(req);
-  await controller.retry(req, 1);
-  await controller.resume(req);
+  await controller.upload(req, 1, 1);
   expect(reports.getSettings).toHaveBeenCalledTimes(1);
   expect(reports.saveSettings).toHaveBeenCalledWith(input, 2);
   expect(reports.testSettings).toHaveBeenCalledTimes(1);
-  expect(reports.retry).toHaveBeenCalledWith(1);
-  expect(reports.resume).toHaveBeenCalledTimes(1);
+  expect(reports.upload).toHaveBeenCalledWith(1, 1);
+  expect(reports.send).toHaveBeenCalledTimes(1);
 });
 
 it('拒绝 HTTP 200 下的业务错误和鉴权失败', async () => {
@@ -302,7 +307,7 @@ it('采集分类固定使用 xiguashort，业务分类名称和翻译标识使�
     businessLookup,
   ]);
 });
-it('按正式服名称复用标签，重名、缺失和错误映射阻断建档', async () => {
+it('可选标签只发送唯一匹配，显式映射须有效且发送前去重', async () => {
   const mock = jest.spyOn(global, 'fetch').mockResolvedValue(
     json({
       tags: [
@@ -313,13 +318,29 @@ it('按正式服名称复用标签，重名、缺失和错误映射阻断建档'
     }),
   );
   const api = new Remote(configuration(connection('test-only')));
-  expect(await api.tagIds(['喜剧', '别名'], { 别名: 8 })).toBe('8');
-  await expect(api.tagIds(['热血'], {})).rejects.toThrow(Pending);
-  await expect(api.tagIds(['其他'], {})).rejects.toThrow(Pending);
-  await expect(api.tagIds(['喜剧'], { 喜剧: 77 })).rejects.toThrow(Pending);
-  expect(await api.tagIds(['喜剧', '热血'], { 热血: 15 })).toBe('8,15');
+  expect(await api.resolveTags([], {})).toEqual({ tagIds: '', skipped: 0 });
+  expect(mock).not.toHaveBeenCalled();
+  expect(
+    await api.resolveTags(['喜剧', '别名', '热血', '2026'], { 别名: 8 }),
+  ).toEqual({ tagIds: '8', skipped: 2 });
+  expect(await api.resolveTags(['热血', '普通话', '已完结'], {})).toEqual({
+    tagIds: '',
+    skipped: 3,
+  });
+  await expect(api.resolveTags(['喜剧'], { 喜剧: 77 })).rejects.toThrow(
+    'REMOTE_TAG_MAP',
+  );
+  expect(await api.resolveTags(['喜剧', '热血'], { 热血: 15 })).toEqual({
+    tagIds: '8,15',
+    skipped: 0,
+  });
   expect(mock).toHaveBeenCalledTimes(1);
   expect(mock.mock.calls[0][1]?.body).toBe(JSON.stringify({ field: 'tags' }));
+});
+it('标签目录请求失败时不能当成空目录继续', async () => {
+  jest.spyOn(global, 'fetch').mockResolvedValue(json(null, 500));
+  const api = new Remote(configuration(connection('test-only')));
+  await expect(api.resolveTags(['喜剧'], {})).rejects.toThrow(RemoteFailure);
 });
 it('同一批剧按本地分类名称上报，未知分类不默认当成短剧', () => {
   const rules = configuration(connection('test-only')).rules;
@@ -607,8 +628,11 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       await db.query(
         "INSERT INTO episode_urls VALUES(1,1,'720p','https://test/1','','','https://test/zh.srt'),(2,2,'720p','https://test/2','','',NULL)",
       );
-      await db.query("INSERT INTO filter_options VALUES(80,'热血',1,2,1)");
+      await db.query(
+        "INSERT INTO filter_options VALUES(80,'热血',1,2,1),(81,'普通话',1,3,1)",
+      );
       await db.query('INSERT INTO series_genre_options VALUES(1,80)');
+      await db.query('UPDATE series SET language_option_id=81 WHERE id=1');
       for (const t of [
         'categories',
         'filter_options',
@@ -802,8 +826,22 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
         await service.resume();
         await service.scan();
       };
+      const upload = () => service.upload(1, savedSettings.revision);
       await scan();
       expect((await status()).counts).toEqual({ queued: 1 });
+      await service.send();
+      expect(mock).not.toHaveBeenCalled();
+      await expect(service.upload(1, 0)).rejects.toThrow('设置已更改');
+      await expect(service.upload(99, savedSettings.revision)).rejects.toThrow(
+        '已完结',
+      );
+      await Promise.all([upload(), upload()]);
+      await expect(service.upload(2, savedSettings.revision)).rejects.toThrow(
+        '正在上传',
+      );
+      expect((await status()).counts).toEqual({ requested: 1 });
+      await scan();
+      expect((await status()).counts).toEqual({ requested: 1 });
       // 进入队列以后撤销完结，发送前必须拦截。改回完结后只在下次扫描入队。
       await db.query('UPDATE series SET is_completed=0 WHERE id=1');
       await service.send();
@@ -814,6 +852,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       expect((await status()).counts).toEqual({ pending: 1 });
       await scan();
       expect((await status()).counts).toEqual({ queued: 1 });
+      await upload();
       await service.send();
       expect((await status()).scan?.blocked).toBeTruthy();
       expect(posts).toBe(0);
@@ -834,17 +873,17 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
         { price_per_episode: 0 },
       ]) {
         Object.assign(draft, access, invalid);
-        await service.retry(1);
+        await upload();
         await service.send();
         expect((await status()).counts).toEqual({ pending: 1 });
         expect(posts).toBe(0);
       }
       Object.assign(draft, access);
       omitEmpty = true;
-      await service.retry(1);
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ failed: 1 });
-      await service.retry(1);
+      await upload();
       await Promise.all([
         service.send(),
         new DramaReportService(db, redis).send(),
@@ -877,6 +916,9 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       ).toBe(false);
       expect(draft.status).toBe(0);
       expect(draft.tag_ids).toBe('41');
+      expect((await service.history(1)).some((e) => e.state === 'tags')).toBe(
+        true,
+      );
       expect(draft.remark).toMatch(/^import_key=[a-f0-9-]{36}$/);
       expect(creates).toBe(1);
       expect(posts).toBe(2);
@@ -890,16 +932,16 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       expect(mock.mock.calls.length).toBe(calls);
       // 只有本地提供了字幕的集才要求对方确认配置。缺集始终失败。
       firstSubtitleConfigured = false;
-      await service.retry(1);
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ failed: 1 });
       firstSubtitleConfigured = true;
       summaryMissing = [2];
-      await service.retry(1);
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ failed: 1 });
       summaryMissing = [];
-      await service.retry(1);
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ success: 1 });
       expect(posts).toBe(2);
@@ -912,6 +954,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
         "UPDATE episode_urls SET subtitle_url='https://test/new.srt' WHERE id=1",
       );
       await scan();
+      await upload();
       await service.send();
       expect(posts).toBe(3);
       expect(saved.get(1)!.subtitles.map((s) => s.subtitle_url)).toEqual([
@@ -922,6 +965,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       // 详情没有给出空数组时，只能核查原视频，更新视频需要拿到完整字幕列表。
       await db.query('UPDATE episodes SET duration=91 WHERE id=2');
       await scan();
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ pending: 1 });
       expect(posts).toBe(3);
@@ -929,11 +973,13 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       await db.query('UPDATE episodes SET duration=90 WHERE id=2');
       await db.query("UPDATE series SET title='新标题' WHERE id=1");
       await scan();
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ pending: 1 });
       expect(creates).toBe(1);
       process.env.REMOTE_DRAMA_UPDATE_PATH = '/drama/update';
       await scan();
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ success: 1 });
       expect(draft.translations[0].title).toBe('新标题');
@@ -944,6 +990,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
         "UPDATE episode_urls SET subtitle_url=NULL,cdn_url='https://test/changed' WHERE id=1",
       );
       await scan();
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ success: 1 });
       expect(posts).toBe(4);
@@ -954,7 +1001,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       // 更新接口已配置后，核对旧收费剧的修正和回读。
       draft.is_vip_only = 1;
       draft.trailer_episode_num = 1;
-      await service.retry(1);
+      await upload();
       await service.send();
       expect(draft).toMatchObject(access);
       expect((await status()).counts).toEqual({ success: 1 });
@@ -962,12 +1009,12 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       saved.clear();
       firstSubtitleConfigured = false;
       resetFreeOnSave = true;
-      await service.retry(1);
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ pending: 1 });
       expect([...saved.values()].map((e) => e.subtitles)).toEqual([[], []]);
       resetFreeOnSave = false;
-      await service.retry(1);
+      await upload();
       await service.send();
       expect(draft).toMatchObject(access);
       expect((await status()).counts).toEqual({ success: 1 });
@@ -1002,12 +1049,14 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       );
       await scan();
       expect((await status()).counts).toEqual({ queued: 1 });
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ success: 1 });
       await db.query("UPDATE categories SET name='新分类' WHERE id=1");
       await scan();
       expect((await status()).counts).toEqual({ queued: 1 });
       await db.query("UPDATE categories SET name='短剧' WHERE id=1");
+      await upload();
       await service.send();
       expect((await status()).counts).toEqual({ success: 1 });
 
@@ -1124,7 +1173,9 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
           expect(masked.base).toBe(raw);
           expect(JSON.stringify(masked)).not.toMatch(/manual-test-only/);
           expect(
-            JSON.stringify(await db.query('SELECT * FROM drama_report_settings')),
+            JSON.stringify(
+              await db.query('SELECT * FROM drama_report_settings'),
+            ),
           ).not.toMatch(/receiver.example.com|manual-test-only/);
           const restored = await settings(db);
           expect(credentials(restored)).toMatchObject({
@@ -1151,7 +1202,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             revision: 4,
             paused: false,
           });
-          expect(kept.paused).toBe(false);
+          expect(kept.paused).toBe(true);
           expect(credentials(await settings(db)).token).toBe(manual.token);
           await expect(
             service.saveSettings(
@@ -1167,16 +1218,16 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             revision: kept.revision,
           });
           expect(rotated).toMatchObject({
-            paused: false,
+            paused: true,
             dailyLimit: kept.dailyLimit,
             intervalSeconds: kept.intervalSeconds,
           });
           expect(credentials(await settings(db)).token).toBe(
             'rotated-test-only',
           );
-          expect(JSON.stringify(await controller.settings(admin))).not.toContain(
-            'rotated-test-only',
-          );
+          expect(
+            JSON.stringify(await controller.settings(admin)),
+          ).not.toContain('rotated-test-only');
           expect((await controller.settings(admin)).base).toBe(raw);
           await expect(
             controller.update(admin, {
@@ -1243,14 +1294,24 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
           await db.query(
             "UPDATE episode_urls SET cdn_url=CONCAT('https://static.656932.com/',id,'.m3u8') WHERE id IN (1,2)",
           );
-          await worker.scan();
+          // 对方既没有本剧题材，也没有“普通话”，仍应能以空标签建草稿并核验分集。
+          await db.query("UPDATE filter_options SET name='悬疑' WHERE id=80");
           await worker.send();
           expect(http).toHaveBeenCalledTimes(2);
-          const configured = await controller.update(admin, {
-            base: setup.base,
-            revision: setup.revision,
-            paused: false,
+          // 即使原来暂停自动发送且尚未扫描，点击也只会创建这一部的任务。
+          await worker.upload(1, setup.revision);
+          expect((await worker.status(1, '', 0)).counts).toEqual({
+            requested: 1,
           });
+          await expect(
+            controller.update(admin, {
+              base: 'https://other.example.com',
+              token: 'other-token',
+              revision: setup.revision,
+              paused: true,
+            }),
+          ).rejects.toThrow('正在上传');
+          const configured = setup;
           const policy = await settings(db);
           expect(configuration(credentials(policy))).toMatchObject({
             base: raw,
@@ -1270,9 +1331,10 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
               used: 1,
               dailyLimit: 30,
               intervalSeconds: 60,
-              paused: false,
+              paused: true,
             },
           });
+          expect(draft.tag_ids).toBe('');
           expect(saved.size).toBe(2);
           expect(await reserve(qr, policy, 2)).toBe(false);
           const advanceMinute = () =>
@@ -1300,6 +1362,86 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             paused: true,
           });
           expect(await reserve(qr, policy, 32)).toBe(false);
+          // 升级旧值不会自动发。启用后走真实调度器和同一台账，暂停后仍能手动上传。
+          await db.query(
+            'UPDATE drama_report_settings SET paused=0 WHERE id=1',
+          );
+          await worker.scan();
+          const setQueued = () =>
+            db.query(
+              "UPDATE drama_report SET state='queued',next_try=NOW() WHERE target=? AND series_id=1",
+              [policy.target],
+            );
+          await setQueued();
+          await advanceMinute();
+          const beforeAuto = http.mock.calls.length;
+          await worker.send();
+          expect(http).toHaveBeenCalledTimes(beforeAuto);
+          const off = await controller.automatic(admin);
+          expect(off).toMatchObject({ enabled: false, pending: 1 });
+          const plan = {
+            enabled: true,
+            revision: off.revision,
+            dailyLimit: 3,
+            intervalSeconds: 60,
+          };
+          await expect(
+            controller.changePlan(admin, { ...plan, intervalSeconds: 59 }),
+          ).rejects.toThrow('间隔');
+          await expect(
+            controller.changePlan(admin, { ...plan, dailyLimit: 31 }),
+          ).rejects.toThrow('额度');
+          const on = await controller.changePlan(admin, plan);
+          expect(on).toMatchObject({ enabled: true, quota: { dailyLimit: 3 } });
+          await expect(controller.changePlan(admin, plan)).rejects.toThrow(
+            '设置已变更',
+          );
+          await db.query(
+            "UPDATE drama_report_scan SET blocked='需要核对' WHERE target=?",
+            [policy.target],
+          );
+          await worker.send();
+          expect(http).toHaveBeenCalledTimes(beforeAuto);
+          await expect(
+            controller.changePlan(admin, { ...plan, revision: on.revision }),
+          ).rejects.toThrow('阻断');
+          const cleared = await controller.changePlan(admin, {
+            ...plan,
+            revision: on.revision,
+            clearBlock: true,
+          });
+          const oldCreates = creates;
+          await worker.send();
+          expect(http.mock.calls.length).toBeGreaterThan(beforeAuto);
+          expect(creates).toBe(oldCreates);
+          expect((await worker.status(1, '', 1)).counts).toEqual({
+            success: 1,
+          });
+          await setQueued();
+          const stopped = await controller.changePlan(admin, {
+            ...plan,
+            enabled: false,
+            revision: cleared.revision,
+          });
+          expect(stopped.enabled).toBe(false);
+          await advanceMinute();
+          // 中断的自动任务不应在暂停时继续，也不能占住手动入口。
+          await db.query(
+            "UPDATE drama_report SET state='auto_uploading' WHERE target=? AND series_id=1",
+            [policy.target],
+          );
+          const callsAfterPause = http.mock.calls.length;
+          await worker.send();
+          expect(http).toHaveBeenCalledTimes(callsAfterPause);
+          expect(await controller.automatic(admin)).toMatchObject({
+            active: null,
+            pending: 1,
+          });
+          await worker.upload(1, stopped.revision);
+          await worker.send();
+          expect((await worker.status(1, '', 1)).counts).toEqual({
+            success: 1,
+          });
         } finally {
           Object.assign(process.env, env);
         }
