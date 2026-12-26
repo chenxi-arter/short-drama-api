@@ -20,6 +20,7 @@ import {
   StopBatch,
 } from './config';
 import { Remote } from './remote';
+import { sync, type Checkpoint } from './sync';
 import { prepare, Series } from './source';
 
 const dns: {
@@ -790,7 +791,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             case '/drama/detail':
               return json({
                 ...draft,
-                source_category_ids: hasCategory ? [4] : [],
+                source_category_ids: hasCategory ? [4] : [99],
               });
             case '/drama-episode/list':
               return list([...saved.values()]);
@@ -875,6 +876,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       hasCategory = true;
       await service.resume();
       const access = {
+        status: 0,
         trailer_episode_num: 2,
         trial_enabled: 0,
         is_vip_only: 0,
@@ -884,7 +886,9 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       for (const invalid of [
         { trailer_episode_num: 1 },
         { is_vip_only: 1 },
-        { trial_enabled: 1 },
+        { trial_enabled: 1, status: 1 },
+        { trial_enabled: 1, trailer_episode_num: 1 },
+        { trial_enabled: 2 },
         { price_per_episode: 0 },
       ]) {
         Object.assign(draft, access, invalid);
@@ -1477,3 +1481,180 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
   },
   30000,
 );
+
+// 接收方在列表中返回导入标记，详情只返回剧集资料。覆盖旧版已建档、本地没有对方 ID 的重试。
+function draftFixture(count = 1) {
+  jest.replaceProperty(process, 'env', { ...env });
+  const conf = configuration(connection('test-only'));
+  const api = new Remote(conf);
+  const title = '回查草稿';
+  const prepared = prepare(
+    {
+      completed: 1,
+      categoryName: 'AI短剧',
+      title,
+      coverUrl: 'https://img.test/c',
+      tags: [],
+      totalEpisodes: count,
+      videos: Array.from({ length: count }, (_, i) => ({
+        id: i + 1,
+        episodeNumber: i + 1,
+        cdn_url: 'https://v.test/' + (i + 1),
+        isVertical: 0,
+        duration: 60,
+      })),
+    } as unknown as Series,
+    'draft-test',
+    conf.rules,
+  );
+  const { remark, ...fields } = prepared.drama;
+  const id = 3010;
+  const rows: { id: number; remark?: string }[] = [{ id, remark }];
+  const detail: Record<string, unknown> = {
+    ...fields,
+    id,
+    status: 0,
+    category_ids: [540],
+    source_category_ids: [],
+    tag_ids: [],
+    trial_enabled: 1,
+  };
+  const episodes = new Map<number, { id: number; source_url: string }>();
+  const summary = {
+    drama_id: id,
+    missing_episode_nos: null,
+    list: prepared.episodes.map((e) => ({
+      episode_no: e.episode_no,
+      episode_status: { configured: true },
+    })),
+  };
+  const list = (items: unknown[]) =>
+    json({ list: items, total_num: items.length, page: 1 });
+  const writes: string[] = [];
+  const save = jest
+    .fn<Promise<void>, [Record<string, string | number>]>()
+    .mockResolvedValue(undefined);
+  const cp: Checkpoint = {
+    admit: () => Promise.resolve(true),
+    save,
+    log: () => Promise.resolve(),
+    drama_id: null,
+    lookup_title: title,
+  };
+  jest.spyOn(global, 'fetch').mockImplementation(async (input, options) => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    const path = url.pathname.slice(4);
+    if (options?.method === 'POST' && path !== '/drama/all-list')
+      writes.push(path);
+    switch (path) {
+      case '/drama/all-list':
+        return json({ languages: [{ short_code: 'zh' }] });
+      case '/drama-source-category/list':
+        return list([{ id: 72, source_site: 'xiguashort', name: 'AI短剧' }]);
+      case '/drama-category/list':
+        return list([{ id: 540, name: 'xg.AI短剧' }]);
+      case '/drama-category/source-categories':
+        return json([{ id: 72 }]);
+      case '/drama/list':
+        return list(rows);
+      case '/drama/detail':
+        return json(detail);
+      case '/drama-episode/list':
+        return list([...episodes.values()]);
+      case '/drama-episode/create': {
+        if (typeof options?.body !== 'string')
+          throw new Error('缺少分集请求体');
+        const body = (await new Response(options.body).json()) as {
+          drama_id: number;
+          episode_no: number;
+          common_video: { source_url: string };
+        };
+        expect(body.drama_id).toBe(id);
+        expect(save).toHaveBeenCalledWith({ drama_id: id });
+        episodes.set(body.episode_no, {
+          ...body,
+          id: body.episode_no,
+          source_url: body.common_video.source_url,
+        });
+        return json(null);
+      }
+      case '/drama-episode/detail':
+        return json(episodes.get(Number(url.searchParams.get('id'))));
+      case '/drama/episode-subtitle-list':
+        return json(summary);
+      default:
+        throw new Error('unexpected request');
+    }
+  });
+  return {
+    rows,
+    detail,
+    cp,
+    writes,
+    save,
+    summary,
+    run: () => sync(api, prepared, conf.rules, cp),
+  };
+}
+
+it('列表唯一标记和详情一致时复用草稿，核验 151 集，再次续传不重复写入', async () => {
+  const f = draftFixture(151);
+  const message = await f.run();
+  expect(message).toContain('已核验 151 集');
+  expect(message).toContain('草稿未直接关联采集分类');
+  expect(message).toContain('对方试看开启');
+  expect(f.writes).toEqual(Array(151).fill('/drama-episode/create'));
+  f.cp.drama_id = 3010;
+  await expect(f.run()).resolves.toContain('本次写入 0 集');
+  expect(f.writes).toHaveLength(151);
+  f.summary.list.pop();
+  await expect(f.run()).rejects.toThrow('未覆盖全部集号');
+});
+
+it.each([
+  [{ remark: 'other' }, '导入标记不符'],
+  [{ id: 123 }, '详情 ID 不符'],
+  [{ source_type: 2 }, '资源模式'],
+  [
+    {
+      translations: [
+        {
+          title: '回查草稿',
+          language: 'zh',
+          is_displayed: 1,
+          cover_url: 'https://img.test/other',
+        },
+      ],
+    },
+    '封面',
+  ],
+  [{ category_ids: [] }, '业务分类'],
+  [{ source_category_ids: [73] }, '采集分类'],
+  [{ source_category_ids: null }, '采集分类'],
+  [{ status: 1 }, '采集分类'],
+  [{ is_vip_only: 1 }, '免费设置'],
+  [{ trailer_episode_num: 0 }, '免费设置'],
+] as const)('草稿回查冲突时不写分集 %j', async (patch, reason) => {
+  const f = draftFixture();
+  Object.assign(f.detail, patch);
+  await expect(f.run()).rejects.toThrow(reason);
+  expect(f.writes).toHaveLength(0);
+});
+
+it('已存 ID 也要重查列表标记，重复、缺失、指向另一部时均停止写入', async () => {
+  const f = draftFixture();
+  f.cp.drama_id = 3010;
+  f.rows.push({ ...f.rows[0], id: 3011 });
+  await expect(f.run()).rejects.toThrow('多个远端短剧');
+  f.rows.shift();
+  await expect(f.run()).rejects.toThrow('已记录的远端 ID 不一致');
+  f.rows[0] = { id: 3010 };
+  await expect(f.run()).rejects.toThrow('未返回导入标记');
+  expect(f.writes).toHaveLength(0);
+});
+it('旧记录已有查找标题但查不到原标记时不重建', async () => {
+  const f = draftFixture();
+  f.rows.length = 0;
+  await expect(f.run()).rejects.toThrow('未重复创建');
+  expect(f.writes).toHaveLength(0);
+});
