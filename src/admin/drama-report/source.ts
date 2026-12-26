@@ -108,8 +108,8 @@ export function prepare(s: Series, key: string, r: Config['rules']) {
     throw new Pending(
       '封面不在允许外发的公开地址范围内，请核对素材域名及链接参数',
     );
-  if (!Object.hasOwn(r.contentTypes, category))
-    throw new Pending('无法确定内容类型，请核对本剧分类名称');
+  // 仅对内容类型兜底，采集和业务分类仍按原名称创建或复用。
+  const defaultedType = !Object.hasOwn(r.contentTypes, category);
   const localLanguage = s.languageName?.trim();
   const language = (
     Object.hasOwn(r.languages, localLanguage)
@@ -184,7 +184,7 @@ export function prepare(s: Series, key: string, r: Config['rules']) {
   ].slice(0, 10);
   const drama = {
     ...r.business,
-    content_type: r.contentTypes[category],
+    content_type: defaultedType ? 1 : r.contentTypes[category],
     // 已验证从 1 连续到末集，同一集的不同清晰度只计一次。
     trailer_episode_num: episodes[episodes.length - 1].episode_no,
     orientation: s.videos[0].isVertical ? 2 : 1,
@@ -201,6 +201,6 @@ export function prepare(s: Series, key: string, r: Config['rules']) {
       },
     ],
   };
-  return { category, drama, episodes, tags };
+  return { category, drama, episodes, tags, defaultedType };
 }
 export type Prepared = ReturnType<typeof prepare>;

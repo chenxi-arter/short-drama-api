@@ -419,6 +419,7 @@ export async function sync(
     ' 集，本次写入 ' +
     written +
     ' 集' +
+    (p.defaultedType ? '，分类「' + category + '」未映射，已按短剧上报' : '') +
     (tagNote ? '，' + tagNote : '')
   );
 }

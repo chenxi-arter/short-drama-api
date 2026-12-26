@@ -342,7 +342,7 @@ it('标签目录请求失败时不能当成空目录继续', async () => {
   const api = new Remote(configuration(connection('test-only')));
   await expect(api.resolveTags(['喜剧'], {})).rejects.toThrow(RemoteFailure);
 });
-it('同一批剧按本地分类名称上报，未知分类不默认当成短剧', () => {
+it('保留内置和自定义类型映射，未匹配时按短剧上报并保留原分类', () => {
   const rules = configuration(connection('test-only')).rules;
   const series = {
     completed: 1,
@@ -361,13 +361,21 @@ it('同一批剧按本地分类名称上报，未知分类不默认当成短剧'
     长剧: 3,
     电影: 4,
   })) {
-    expect(
-      prepare({ ...series, categoryName }, 'k', rules).drama.content_type,
-    ).toBe(type);
+    expect(prepare({ ...series, categoryName }, 'k', rules)).toMatchObject({
+      defaultedType: false,
+      drama: { content_type: type },
+    });
   }
   for (const categoryName of ['综艺', '喜剧', 'constructor']) {
+    expect(prepare({ ...series, categoryName }, 'k', rules)).toMatchObject({
+      category: categoryName,
+      defaultedType: true,
+      drama: { content_type: 1 },
+    });
+  }
+  for (const categoryName of ['  ', '长'.repeat(48)]) {
     expect(() => prepare({ ...series, categoryName }, 'k', rules)).toThrow(
-      '无法确定内容类型',
+      '分类缺失或超过 50 字',
     );
   }
   try {
@@ -723,6 +731,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
         broken = true,
         hasCategory = false;
       let bindings = [88];
+      let categoryName = '短剧';
       let sourceExists = false,
         businessExists = false,
         omitEmpty = false;
@@ -748,14 +757,20 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             case '/drama-source-category/list':
               return list(
                 sourceExists
-                  ? [{ id: 4, source_site: 'xiguashort', name: '短剧' }]
+                  ? [{ id: 4, source_site: 'xiguashort', name: categoryName }]
                   : [],
               );
             case '/drama-source-category/create':
               sourceExists = true;
-              return json({ id: 4, source_site: 'xiguashort', name: '短剧' });
+              return json({
+                id: 4,
+                source_site: 'xiguashort',
+                name: categoryName,
+              });
             case '/drama-category/list':
-              return list(businessExists ? [{ id: 5, name: 'xg.短剧' }] : []);
+              return list(
+                businessExists ? [{ id: 5, name: 'xg.' + categoryName }] : [],
+              );
             case '/drama-category/create':
               businessExists = true;
               return json(null);
@@ -1294,7 +1309,11 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
           await db.query(
             "UPDATE episode_urls SET cdn_url=CONCAT('https://static.656932.com/',id,'.m3u8') WHERE id IN (1,2)",
           );
-          // 对方既没有本剧题材，也没有“普通话”，仍应能以空标签建草稿并核验分集。
+          // 未知分类和空标签同时出现时，手动建档和后续自动核验都应通过。
+          categoryName = '都市故事';
+          await db.query('UPDATE categories SET name=? WHERE id=1', [
+            categoryName,
+          ]);
           await db.query("UPDATE filter_options SET name='悬疑' WHERE id=80");
           await worker.send();
           expect(http).toHaveBeenCalledTimes(2);
@@ -1334,7 +1353,10 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
               paused: true,
             },
           });
-          expect(draft.tag_ids).toBe('');
+          expect(draft).toMatchObject({ tag_ids: '', content_type: 1 });
+          expect((await worker.status(1, '', 1)).rows[0].message).toContain(
+            '分类「都市故事」未映射，已按短剧上报',
+          );
           expect(saved.size).toBe(2);
           expect(await reserve(qr, policy, 2)).toBe(false);
           const advanceMinute = () =>
