@@ -146,6 +146,9 @@ export function configuration(
   };
   if (
     !tags ||
+    typeof tags !== 'object' ||
+    Array.isArray(tags) ||
+    Object.keys(tags).some((name) => !name.trim() || name.trim() !== name) ||
     Object.values(tags).some((id) => !Number.isSafeInteger(id) || id <= 0) ||
     Object.values(languages).some((v) => typeof v !== 'string' || !v.trim())
   )

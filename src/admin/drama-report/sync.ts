@@ -1,5 +1,5 @@
 import { CategoryGap, Config, digest, Pending, RemoteFailure } from './config';
-import { positive, Remote, RemoteRow as Row } from './remote';
+import { isTagId, positive, Remote, RemoteRow as Row } from './remote';
 import { Prepared, http } from './source';
 
 type Episode = Prepared['episodes'][number];
@@ -47,6 +47,8 @@ function verifyCategory(detail: Row, categoryId: number, sourceId: number) {
     throw new CategoryGap(
       '对方详情未确认业务分类 #' + categoryId + '，已停止写入',
     );
+  if (business.some((id) => id !== categoryId))
+    throw new Pending('对方有额外业务分类，请人工核对，未自动移除');
   if (ids(detail.source_category_ids).includes(sourceId)) return;
   // api.category 已回查业务分类与采集分类的绑定。创建草稿的接口没有剧级采集分类入参。
   // 只接受明确的空数组和唯一正确的业务分类，不把分类间绑定冒充剧级归属。
@@ -142,13 +144,22 @@ function positiveInteger(value: unknown) {
   return Number.isSafeInteger(n) && n > 0 ? n : 0;
 }
 
-function sameDrama(
-  detail: Row,
-  drama: Prepared['drama'] & { tag_ids: string },
-) {
+function detailTags(detail: Row) {
+  const tags = detail.tag_ids;
+  if (!Array.isArray(tags) || !tags.every(isTagId))
+    throw new Pending('对方详情未返回有效的标签 ID 数组，已停止写入');
+  return new Set<number>(tags);
+}
+
+function sameTags(actual: Set<number>, expected: Set<number>) {
+  return (
+    actual.size === expected.size && [...actual].every((id) => expected.has(id))
+  );
+}
+
+function sameDrama(detail: Row, drama: Prepared['drama']) {
   const {
     translations,
-    tag_ids,
     orientation,
     completion_status,
     source_type,
@@ -163,8 +174,6 @@ function sameDrama(
       source_type,
       content_type,
     }) &&
-    ids(tag_ids).length === ids(detail.tag_ids).length &&
-    ids(tag_ids).every((id) => ids(detail.tag_ids).includes(id)) &&
     Array.isArray(detail.translations) &&
     detail.translations.some((t) => matches(t, translations[0]))
   );
@@ -368,17 +377,17 @@ export async function sync(
   cp: Checkpoint,
 ) {
   const { episodes, category } = p;
-  const { tagIds, skipped } = await api.resolveTags(p.tags, r.tags);
-  const drama = { ...p.drama, tag_ids: tagIds };
-  const translation = drama.translations[0];
+  const translation = p.drama.translations[0];
   if (!(await api.languages()).has(translation.language))
     throw new Pending('对方不支持语言 ' + translation.language);
-  // 本地校验、标签与语言匹配通过之后，在第一笔可能写入的操作前计数。
+  // 分类和标签都可能写入，须先确认额度和任务仍有效。
   if (!(await cp.admit())) throw new DeferredReport();
-  const tagNote = skipped ? '已跳过 ' + skipped + ' 个缺失或重名的标签' : '';
-  if (tagNote) await cp.log('tags', tagNote);
   const { sourceId, categoryId } = await api.category(category);
   await cp.save({ source_category_id: sourceId, category_id: categoryId });
+  const expectedTags = await api.resolveTags(p.tags, r.tags, (name, id) =>
+    cp.log('tags', '标签「' + name + '」对应远端 ID ' + id),
+  );
+  const drama = { ...p.drama, tag_ids: [...expectedTags].join(',') };
   const body = { ...drama, category_ids: String(categoryId) };
   let id = cp.drama_id ? positive(cp.drama_id) : null;
   let detail: Row;
@@ -405,14 +414,18 @@ export async function sync(
   } else {
     detail = await verifiedDetail(api, id, drama);
   }
+  const actualTags = detailTags(detail);
+  let tagsMatch = sameTags(actualTags, expectedTags);
   const changed =
-    !sameDrama(detail, drama) || !ids(detail.category_ids).includes(categoryId);
+    !tagsMatch ||
+    !sameDrama(detail, drama) ||
+    !ids(detail.category_ids).includes(categoryId);
   if (changed && r.updatePath) {
     if (
       detail.translations?.length !== 1 ||
       detail.translations[0].language !== translation.language ||
       ids(detail.category_ids).length > 1 ||
-      ids(detail.tag_ids).some((t) => !ids(body.tag_ids).includes(t))
+      [...actualTags].some((t) => !expectedTags.has(t))
     )
       throw new Pending('对方有额外语言、分类或标签，需要人工核对');
     await api.call(r.updatePath, {
@@ -429,6 +442,7 @@ export async function sync(
       offline_at: detail.offline_at,
     });
     detail = await verifiedDetail(api, id, drama);
+    tagsMatch = sameTags(detailTags(detail), expectedTags);
   }
   // 已有剧改分类时，仅挂起这一部，避免阻塞其余历史剧。
   if (
@@ -442,20 +456,29 @@ export async function sync(
     throw new Pending(
       '免费设置未通过核验，请检查免费集数、VIP、试看和单集价格，未写入分集',
     );
+  if (!tagsMatch)
+    throw new Pending(
+      '主剧标签与本地不一致，请核对远端标签或更新接口，未写入分集',
+    );
+  // 分集 create 会覆盖已有视频与字幕。主剧资料未通过时不要先写分集。
+  if (!sameDrama(detail, drama))
+    throw new Pending(
+      '主剧资料不一致，请确认对方更新接口或手动修正，未写入分集',
+    );
   const written = await syncEpisodes(api, id, episodes, cp);
   // 分集保存可能触发对方重新统计主剧，最后再确认免费范围。
   if (written) {
     detail = await verifiedDetail(api, id, drama);
     verifyCategory(detail, categoryId, sourceId);
+    if (!sameTags(detailTags(detail), expectedTags))
+      throw new Pending('分集写入后主剧标签不一致，请核对远端标签');
     if (!fullAccess(detail, drama.trailer_episode_num))
       throw new Pending(
         '分集写入后免费设置回查不一致，请核对免费集数、VIP 和试看开关',
       );
+    if (!sameDrama(detail, drama))
+      throw new Pending('分集写入后主剧资料不一致，请核对远端详情');
   }
-  if (!sameDrama(detail, drama))
-    throw new Pending(
-      '分集已核验，主剧资料不一致，请确认对方更新接口或手动修正',
-    );
   return (
     '已核验 ' +
     episodes.length +
@@ -471,6 +494,6 @@ export async function sync(
       ? '，对方试看开启，免费范围覆盖全集'
       : '') +
     (p.defaultedType ? '，分类「' + category + '」未映射，已按短剧上报' : '') +
-    (tagNote ? '，' + tagNote : '')
+    (expectedTags.size ? '，已核验 ' + expectedTags.size + ' 个标签' : '')
   );
 }

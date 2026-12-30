@@ -20,7 +20,7 @@ import {
   StopBatch,
 } from './config';
 import { Remote } from './remote';
-import { sync, type Checkpoint } from './sync';
+import { DeferredReport, sync, type Checkpoint } from './sync';
 import { prepare, Series } from './source';
 
 const dns: {
@@ -57,6 +57,12 @@ const requestShapes = {
   '/drama-category/source-categories': {
     id: 'number',
     source_category_ids: ['number'],
+  },
+  '/drama-tag/create': {
+    name: 'string',
+    translation_flag: 'string',
+    sort: 'number',
+    status: 'number',
   },
   '/drama/create': {
     category_ids: 'string',
@@ -308,41 +314,249 @@ it('采集分类固定使用 xiguashort，业务分类名称和翻译标识使�
     businessLookup,
   ]);
 });
-it('可选标签只发送唯一匹配，显式映射须有效且发送前去重', async () => {
-  const mock = jest.spyOn(global, 'fetch').mockResolvedValue(
-    json({
+describe('v1.1 标签管理', () => {
+  const urban = { name: '都市', id: 702, status: 1 };
+  const page = (...rows: unknown[]) =>
+    json({ list: rows, total_num: rows.length, page: 1 });
+  const api = () => new Remote(configuration(connection('test-only')));
+  const record = () => Promise.resolve();
+
+  it('五类标签去重，保留第十个以后的名称，并预检空白和长度', () => {
+    const series = {
+      completed: 1,
+      title: '演示',
+      categoryName: '短剧',
+      coverUrl: 'https://img.test/c',
       tags: [
-        { id: 8, name: '喜剧' },
-        { id: 10, name: '热血' },
-        { id: 15, name: '热血' },
+        ' 甜宠 ',
+        '甜宠',
+        ...Array.from({ length: 8 }, (_, i) => '题材' + i),
       ],
-    }),
-  );
-  const api = new Remote(configuration(connection('test-only')));
-  expect(await api.resolveTags([], {})).toEqual({ tagIds: '', skipped: 0 });
-  expect(mock).not.toHaveBeenCalled();
-  expect(
-    await api.resolveTags(['喜剧', '别名', '热血', '2026'], { 别名: 8 }),
-  ).toEqual({ tagIds: '8', skipped: 2 });
-  expect(await api.resolveTags(['热血', '普通话', '已完结'], {})).toEqual({
-    tagIds: '',
-    skipped: 3,
+      regionName: '中国',
+      languageName: '普通话',
+      yearName: '2026',
+      statusName: '已完结',
+      videos: [
+        { id: 1, episodeNumber: 1, cdn_url: 'https://v.test/1', isVertical: 0 },
+      ],
+    } as unknown as Series;
+    const prepareTags = () =>
+      prepare(series, 'tag-test', configuration(connection('test-only')).rules)
+        .tags;
+    expect(prepareTags()).toEqual([
+      '甜宠',
+      ...series.tags.slice(2),
+      '中国',
+      '普通话',
+      '2026',
+      '已完结',
+    ]);
+    series.tags = ['  '];
+    expect(prepareTags).toThrow('不能为空');
+    series.tags = ['剧'.repeat(51)];
+    expect(prepareTags).toThrow('超过 50');
   });
-  await expect(api.resolveTags(['喜剧'], { 喜剧: 77 })).rejects.toThrow(
-    'REMOTE_TAG_MAP',
-  );
-  expect(await api.resolveTags(['喜剧', '热血'], { 热血: 15 })).toEqual({
-    tagIds: '8,15',
-    skipped: 0,
+
+  it('不带 status 查完整分页，精确复用，缺失才创建并回查，重跑不重复创建', async () => {
+    const similar = { name: '都市爱情', id: 700, status: 1 };
+    const romance = { name: ' 甜宠 ', id: 701, status: 1 };
+    const mock = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce(
+        json({ list: [{ ...similar, name: '甜宠剧' }], page: 1, total_num: 2 }),
+      )
+      .mockResolvedValueOnce(json({ list: [romance], page: 2, total_num: 2 }))
+      .mockResolvedValueOnce(page(similar))
+      .mockResolvedValueOnce(json(null))
+      .mockResolvedValueOnce(page(similar, urban))
+      .mockResolvedValueOnce(page(romance))
+      .mockResolvedValueOnce(page(urban));
+    const remote = api();
+    const save = jest.fn(record);
+    expect(await remote.resolveTags([], {}, save)).toEqual(new Set());
+    expect(mock).not.toHaveBeenCalled();
+    for (let i = 0; i < 2; i++) {
+      expect(
+        await remote.resolveTags(['甜宠', '都市', '甜宠'], {}, save),
+      ).toEqual(new Set([701, 702]));
+    }
+    expect(save.mock.calls.slice(0, 2)).toEqual([
+      ['甜宠', 701],
+      ['都市', 702],
+    ]);
+    const requests = mock.mock.calls.map(([input, options]) => {
+      const url = new URL(input instanceof Request ? input.url : input);
+      return [
+        options?.method,
+        url.pathname,
+        options?.body || Object.fromEntries(url.searchParams),
+      ];
+    });
+    const lookup = (name: string, n = 1) => [
+      'GET',
+      '/api/drama-tag/list',
+      { name, page: String(n), page_size: '200' },
+    ];
+    expect(requests).toEqual([
+      lookup('甜宠'),
+      lookup('甜宠', 2),
+      lookup('都市'),
+      [
+        'POST',
+        '/api/drama-tag/create',
+        JSON.stringify({
+          name: '都市',
+          translation_flag: '',
+          sort: 0,
+          status: 1,
+        }),
+      ],
+      lookup('都市'),
+      lookup('甜宠'),
+      lookup('都市'),
+    ]);
   });
-  expect(mock).toHaveBeenCalledTimes(1);
-  expect(mock.mock.calls[0][1]?.body).toBe(JSON.stringify({ field: 'tags' }));
+
+  it('后续标签禁用时不提前创建前面的缺失标签', async () => {
+    const mock = jest
+      .spyOn(global, 'fetch')
+      .mockImplementation((input, options) => {
+        const url = new URL(input instanceof Request ? input.url : input);
+        if (options?.method === 'POST') return Promise.resolve(json(null));
+        return Promise.resolve(
+          url.searchParams.get('name') === '都市'
+            ? page({ ...urban, status: 0 })
+            : page(),
+        );
+      });
+    await expect(
+      api().resolveTags(['甜宠', '都市'], {}, record),
+    ).rejects.toThrow(Pending);
+    expect(mock.mock.calls.map(([, opts]) => opts?.method)).toEqual([
+      'GET',
+      'GET',
+    ]);
+  });
+
+  it('不同远端名称返回同一 ID 时不静默合并', async () => {
+    jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce(page(urban))
+      .mockResolvedValueOnce(page({ ...urban, name: '甜宠' }));
+    await expect(
+      api().resolveTags(['都市', '甜宠'], {}, record),
+    ).rejects.toThrow(Pending);
+  });
+
+  it.each(['总数变化', '跨页重复'])(
+    '分页%s时不可判定标签缺失',
+    async (reason) => {
+      const first = { ...urban, name: '都市爱情' };
+      const second =
+        reason === '跨页重复' ? first : { ...urban, id: 704, name: '都市故事' };
+      const mock = jest
+        .spyOn(global, 'fetch')
+        .mockResolvedValueOnce(
+          json({
+            list: [first],
+            page: 1,
+            total_num: reason === '跨页重复' ? 2 : 3,
+          }),
+        )
+        .mockResolvedValueOnce(json({ list: [second], page: 2, total_num: 2 }))
+        .mockResolvedValueOnce(json(null))
+        .mockResolvedValueOnce(page(urban));
+      await expect(api().resolveTags(['都市'], {}, record)).rejects.toThrow(
+        RemoteFailure,
+      );
+      expect(mock).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('显式别名须指向唯一启用标签，合并同一 ID，映射失效不能自动创建', async () => {
+    const mock = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce(json([urban]))
+      .mockResolvedValueOnce(page(urban))
+      .mockResolvedValueOnce(json([]));
+    const aliases = { 城市: 702 };
+    expect(await api().resolveTags(['城市', '都市'], aliases, record)).toEqual(
+      new Set([702]),
+    );
+    await expect(api().resolveTags(['城市'], aliases, record)).rejects.toThrow(
+      'REMOTE_TAG_MAP',
+    );
+    expect(mock.mock.calls.map(([url]) => (url as URL).pathname)).toEqual([
+      '/api/drama-tag/all-list',
+      '/api/drama-tag/list',
+      '/api/drama-tag/all-list',
+    ]);
+  });
+
+  it.each([
+    [{ ...urban, status: 0 }],
+    [urban, { ...urban, id: 703, status: 0 }],
+    [{ ...urban, id: 0 }],
+    [{ ...urban, status: undefined }],
+  ])('同名禁用、重名或数据不明时暂停，不创建 %j', async (...rows) => {
+    const mock = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce(page(...rows));
+    await expect(api().resolveTags(['都市'], {}, record)).rejects.toThrow(
+      Pending,
+    );
+    expect(mock).toHaveBeenCalledTimes(1);
+  });
+
+  it('查询业务失败或分页异常时不能视为零匹配', async () => {
+    const mock = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce(json(null, 500))
+      .mockResolvedValueOnce(json({ list: [], total_num: '' }))
+      .mockResolvedValueOnce(page({ id: 1 }));
+    for (let i = 0; i < 3; i++)
+      await expect(api().resolveTags(['都市'], {}, record)).rejects.toThrow(
+        RemoteFailure,
+      );
+    expect(mock).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['超时', '重名'])(
+    '创建%s后仅回查，能确认唯一启用项则继续',
+    async (reason) => {
+      const mock = jest.spyOn(global, 'fetch').mockResolvedValueOnce(page());
+      if (reason === '超时') mock.mockRejectedValueOnce(new Error('timeout'));
+      else mock.mockResolvedValueOnce(json(null, 400));
+      mock.mockResolvedValueOnce(page(urban));
+      expect(await api().resolveTags(['都市'], {}, record)).toEqual(
+        new Set([702]),
+      );
+      expect(mock.mock.calls.map(([, opts]) => opts?.method)).toEqual([
+        'GET',
+        'POST',
+        'GET',
+      ]);
+    },
+  );
+
+  it('创建后回查失败转待处理，鉴权失败直接阻断', async () => {
+    const mock = jest
+      .spyOn(global, 'fetch')
+      .mockResolvedValueOnce(page())
+      .mockResolvedValueOnce(json(null))
+      .mockRejectedValueOnce(new Error())
+      .mockResolvedValueOnce(page())
+      .mockResolvedValueOnce(json(null, 403));
+    await expect(api().resolveTags(['都市'], {}, record)).rejects.toThrow(
+      Pending,
+    );
+    await expect(api().resolveTags(['都市'], {}, record)).rejects.toThrow(
+      StopBatch,
+    );
+    expect(mock).toHaveBeenCalledTimes(5);
+  });
 });
-it('标签目录请求失败时不能当成空目录继续', async () => {
-  jest.spyOn(global, 'fetch').mockResolvedValue(json(null, 500));
-  const api = new Remote(configuration(connection('test-only')));
-  await expect(api.resolveTags(['喜剧'], {})).rejects.toThrow(RemoteFailure);
-});
+
 it('保留内置和自定义类型映射，未匹配时按短剧上报并保留原分类', () => {
   const rules = configuration(connection('test-only')).rules;
   const series = {
@@ -710,6 +924,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       ).rejects.toThrow('令牌');
 
       type MockBody = {
+        name: string;
         id: number;
         status: number;
         translations: { title: string }[];
@@ -731,6 +946,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
         posts = 0,
         broken = true,
         hasCategory = false;
+      const tagRows = [{ id: 41, name: '热血', status: 1 }];
       let bindings = [88];
       let categoryName = '短剧';
       let sourceExists = false,
@@ -752,9 +968,21 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
               : undefined;
           switch (url.pathname.slice(4)) {
             case '/drama/all-list':
-              return body?.field === 'tags'
-                ? json({ tags: [{ id: 41, name: '热血' }] })
-                : json({ languages: [{ short_code: 'zh' }] });
+              return json({ languages: [{ short_code: 'zh' }] });
+            case '/drama-tag/all-list':
+              return json(tagRows);
+            case '/drama-tag/list':
+              return list(
+                tagRows.filter((t) => t.name === url.searchParams.get('name')),
+              );
+            case '/drama-tag/create':
+              if (!body) throw new Error();
+              tagRows.push({
+                id: 41 + tagRows.length,
+                name: body.name,
+                status: body.status,
+              });
+              return json(null);
             case '/drama-source-category/list':
               return list(
                 sourceExists
@@ -791,6 +1019,9 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             case '/drama/detail':
               return json({
                 ...draft,
+                tag_ids: draft.tag_ids
+                  ? draft.tag_ids.split(',').map(Number).reverse()
+                  : [],
                 source_category_ids: hasCategory ? [4] : [99],
               });
             case '/drama-episode/list':
@@ -934,7 +1165,8 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
         ),
       ).toBe(false);
       expect(draft.status).toBe(0);
-      expect(draft.tag_ids).toBe('41');
+      expect(draft.tag_ids).toBe('41,42');
+      expect(tagRows.map((t) => t.name)).toEqual(['热血', '普通话']);
       expect((await service.history(1)).some((e) => e.state === 'tags')).toBe(
         true,
       );
@@ -1039,7 +1271,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       expect((await status()).counts).toEqual({ success: 1 });
       expect(posts).toBe(6);
       const check = await service.testSettings();
-      expect(check).toEqual({ languages: 1, tags: 1 });
+      expect(check).toEqual({ languages: 1, tags: 2 });
       expect(
         mock.mock.calls.every(
           ([, opts]) =>
@@ -1303,7 +1535,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             );
           await expect(worker.testSettings()).resolves.toEqual({
             languages: 1,
-            tags: 1,
+            tags: 2,
           });
           expect(http).toHaveBeenCalledTimes(2);
           await db.query('UPDATE series SET is_active=0 WHERE id<>1');
@@ -1318,7 +1550,10 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
           await db.query('UPDATE categories SET name=? WHERE id=1', [
             categoryName,
           ]);
-          await db.query("UPDATE filter_options SET name='悬疑' WHERE id=80");
+          await db.query('UPDATE filter_options SET is_active=0 WHERE id=80');
+          await db.query(
+            'UPDATE series SET language_option_id=NULL WHERE id=1',
+          );
           await worker.send();
           expect(http).toHaveBeenCalledTimes(2);
           // 即使原来暂停自动发送且尚未扫描，点击也只会创建这一部的任务。
@@ -1483,7 +1718,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
 );
 
 // 接收方在列表中返回导入标记，详情只返回剧集资料。覆盖旧版已建档、本地没有对方 ID 的重试。
-function draftFixture(count = 1) {
+function draftFixture(count = 1, tags: string[] = []) {
   jest.replaceProperty(process, 'env', { ...env });
   const conf = configuration(connection('test-only'));
   const api = new Remote(conf);
@@ -1494,7 +1729,7 @@ function draftFixture(count = 1) {
       categoryName: 'AI短剧',
       title,
       coverUrl: 'https://img.test/c',
-      tags: [],
+      tags,
       totalEpisodes: count,
       videos: Array.from({ length: count }, (_, i) => ({
         id: i + 1,
@@ -1549,6 +1784,8 @@ function draftFixture(count = 1) {
     switch (path) {
       case '/drama/all-list':
         return json({ languages: [{ short_code: 'zh' }] });
+      case '/drama-tag/list':
+        return list([{ id: 701, name: '甜宠', status: 1 }]);
       case '/drama-source-category/list':
         return list([{ id: 72, source_site: 'xiguashort', name: 'AI短剧' }]);
       case '/drama-category/list':
@@ -1597,6 +1834,41 @@ function draftFixture(count = 1) {
   };
 }
 
+it('主剧方向不一致时须在写入分集前暂停', async () => {
+  const f = draftFixture();
+  f.detail.orientation = 2;
+  await expect(f.run()).rejects.toThrow('主剧资料不一致');
+  expect(f.writes).toEqual([]);
+});
+
+it('即使采集分类正确，多余的手动业务分类也不能通过核验', async () => {
+  const f = draftFixture();
+  f.detail.category_ids = [540, 541];
+  f.detail.source_category_ids = [72];
+  await expect(f.run()).rejects.toThrow('业务分类');
+  expect(f.writes).toEqual([]);
+});
+
+it('未获额度时不创建标签或写入其他数据', async () => {
+  const f = draftFixture(1, ['都市']);
+  f.cp.admit = () => Promise.resolve(false);
+  await expect(f.run()).rejects.toThrow(DeferredReport);
+  expect(f.writes).toEqual([]);
+});
+
+it('旧草稿缺少标签时不发分集，补齐后写入并再次核对标签', async () => {
+  const f = draftFixture(1, ['甜宠']);
+  await expect(f.run()).rejects.toThrow('主剧标签');
+  expect(f.writes).toEqual([]);
+  f.detail.tag_ids = [701];
+  f.cp.log = (state) => {
+    if (state === 'sent') f.detail.tag_ids = [];
+    return Promise.resolve();
+  };
+  await expect(f.run()).rejects.toThrow('分集写入后主剧标签不一致');
+  expect(f.writes).toEqual(['/drama-episode/create']);
+});
+
 it('列表唯一标记和详情一致时复用草稿，核验 151 集，再次续传不重复写入', async () => {
   const f = draftFixture(151);
   const message = await f.run();
@@ -1628,6 +1900,9 @@ it.each([
     },
     '封面',
   ],
+  [{ tag_ids: [999] }, '主剧标签'],
+  [{ tag_ids: null }, '标签 ID 数组'],
+  [{ tag_ids: [false] }, '标签 ID 数组'],
   [{ category_ids: [] }, '业务分类'],
   [{ source_category_ids: [73] }, '采集分类'],
   [{ source_category_ids: null }, '采集分类'],

@@ -60,3 +60,6 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 
 # 安全审计目录（不提交）
 /safe
+
+# Local reporting notes
+/docs/drama-report.md

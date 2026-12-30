@@ -24,6 +24,10 @@ export function positive(value: unknown): number {
   return n;
 }
 
+export function isTagId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
 export class Remote {
   constructor(
     private readonly config: Pick<Config, 'base' | 'token'> & {
@@ -89,9 +93,10 @@ export class Remote {
   }
   async list(path: string, params: Record<string, string | number>) {
     const rows: RemoteRow[] = [];
+    let expectedTotal: number | undefined;
     for (let page = 1; ; page++) {
       const data = await this.call<{
-        total_num: number;
+        total_num: number | string;
         list: RemoteRow[];
         page?: number;
       }>(path, undefined, {
@@ -102,12 +107,18 @@ export class Remote {
       const total = Number(data?.total_num);
       if (
         !Array.isArray(data?.list) ||
-        data.total_num == null ||
+        (typeof data.total_num !== 'number' &&
+          !(
+            typeof data.total_num === 'string' && /^\d+$/.test(data.total_num)
+          )) ||
         !Number.isSafeInteger(total) ||
         total < 0 ||
         (data.page != null && Number(data.page) !== page)
       )
         throw new RemoteFailure(path + ' 分页结构异常');
+      expectedTotal ??= total;
+      if (expectedTotal !== total)
+        throw new RemoteFailure(path + ' 分页总数已变化，需重新查询');
       rows.push(...data.list);
       if (rows.length === total) return rows;
       if (!data.list.length || rows.length > total)
@@ -131,48 +142,121 @@ export class Remote {
     this.codes = codes;
     return codes;
   }
-  private catalog?: Map<number, string>;
-
+  // 仅用于连接测试和显式 ID 映射。启用列表看不到禁用项，不能据此创建。
   async tagCatalog() {
-    if (this.catalog) return this.catalog;
-    const data = await this.call<{ tags: { id: number; name: string }[] }>(
-      '/drama/all-list',
-      { field: 'tags' },
-    );
-    if (!Array.isArray(data?.tags)) throw new RemoteFailure('对方标签列表异常');
+    const rows = await this.call<RemoteRow[]>('/drama-tag/all-list');
+    if (!Array.isArray(rows)) throw new RemoteFailure('对方标签列表异常');
     const catalog = new Map<number, string>();
-    for (const row of data.tags) {
-      const id = positive(row.id);
-      const name = typeof row.name === 'string' ? row.name.trim() : '';
-      if (!name || (catalog.has(id) && catalog.get(id) !== name))
+    for (const row of rows) {
+      const name = typeof row?.name === 'string' ? row.name.trim() : '';
+      if (!name || !isTagId(row.id) || catalog.has(row.id))
         throw new RemoteFailure('对方标签数据异常');
-      catalog.set(id, name);
+      catalog.set(row.id, name);
     }
-    this.catalog = catalog;
     return catalog;
   }
 
-  // tag_ids 可空。只复用唯一同名或显式指定的远端 ID，不回填本地筛选项 ID。
-  async resolveTags(names: string[], overrides: Record<string, number>) {
-    const ids = new Set<number>();
-    let skipped = 0;
-    if (!names.length) return { tagIds: '', skipped };
-    const catalog = await this.tagCatalog();
-    for (const name of names) {
-      if (Object.hasOwn(overrides, name)) {
-        const id = overrides[name];
-        if (!catalog.has(id))
-          throw new Pending(
-            '指定的标签 ID ' + id + ' 不存在，请核对 REMOTE_TAG_MAP 后重试',
-          );
-        ids.add(id);
-        continue;
-      }
-      const matches = [...catalog].filter(([, label]) => label === name);
-      if (matches.length === 1) ids.add(matches[0][0]);
-      else skipped++;
+  private async findTag(name: string) {
+    // name 为模糊查询。必须查完全部页且不能过滤禁用项。
+    const rows = await this.list('/drama-tag/list', { name });
+    const seen = new Set<number>();
+    let match: { id: number; status: unknown } | undefined;
+    for (const row of rows) {
+      if (typeof row?.name !== 'string' || !row.name.trim())
+        throw new RemoteFailure('对方标签名称异常，无法确认是否存在');
+      if (!isTagId(row.id))
+        throw new Pending('查询标签「' + name + '」时返回无效 ID');
+      if (seen.has(row.id))
+        throw new RemoteFailure('标签分页重复返回同一 ID，需重新查询');
+      seen.add(row.id);
+      if (row.name.trim() !== name) continue;
+      if (match)
+        throw new Pending('标签「' + name + '」存在多个同名项，请核对');
+      match = { id: row.id, status: row.status };
     }
-    return { tagIds: [...ids].join(','), skipped };
+    if (!match) return;
+    if (match.status !== 1 && match.status !== '1')
+      throw new Pending('标签「' + name + '」已禁用或状态不明，请核对');
+    return match.id;
+  }
+
+  private async createTag(name: string) {
+    // 创建返回 data:null。重名、超时也可能已落库，只按名称回查一次。
+    let failure = '';
+    try {
+      await this.call('/drama-tag/create', {
+        name,
+        translation_flag: '',
+        sort: 0,
+        status: 1,
+      });
+    } catch (error) {
+      if (error instanceof StopBatch || !(error instanceof RemoteFailure))
+        throw error;
+      failure = error.message + '，';
+    }
+    try {
+      const id = await this.findTag(name);
+      if (id) return id;
+    } catch (error) {
+      if (error instanceof StopBatch || !(error instanceof RemoteFailure))
+        throw error;
+      failure += error.message + '，';
+    }
+    throw new Pending(
+      failure + '标签「' + name + '」创建后未能确认 ID，请先核对远端记录',
+    );
+  }
+
+  async resolveTags(
+    names: string[],
+    overrides: Record<string, number>,
+    record: (name: string, id: number) => Promise<void>,
+  ) {
+    // 先查完全部名称和映射。若后面的标签禁用或有冲突，不提前创建前面的标签。
+    const targets = new Map<string, string>();
+    const resolved = new Map<string, number | undefined>();
+    const byId = new Map<number, string>();
+    const remember = (name: string, id: number | undefined) => {
+      if (id !== undefined) {
+        if (byId.has(id) && byId.get(id) !== name)
+          throw new Pending('不同远端标签返回相同 ID ' + id + '，请核对');
+        byId.set(id, name);
+      }
+      resolved.set(name, id);
+    };
+    let catalog: Map<number, string> | undefined;
+    for (const local of new Set(names)) {
+      let name = local;
+      const mapped = Object.hasOwn(overrides, local)
+        ? overrides[local]
+        : undefined;
+      if (mapped !== undefined) {
+        catalog ??= await this.tagCatalog();
+        const label = catalog.get(mapped);
+        if (!label)
+          throw new Pending(
+            '标签 ID ' + mapped + ' 不在启用列表，请核对 REMOTE_TAG_MAP',
+          );
+        name = label;
+      }
+      targets.set(local, name);
+      if (!resolved.has(name)) remember(name, await this.findTag(name));
+      if (mapped !== undefined && resolved.get(name) !== mapped)
+        throw new Pending('标签「' + local + '」与 REMOTE_TAG_MAP 不符');
+    }
+
+    const ids = new Set<number>();
+    for (const [local, name] of targets) {
+      let id = resolved.get(name);
+      if (id === undefined) {
+        id = await this.createTag(name);
+        remember(name, id);
+      }
+      ids.add(id);
+      await record(local, id);
+    }
+    return ids;
   }
 
   async category(name: string) {
