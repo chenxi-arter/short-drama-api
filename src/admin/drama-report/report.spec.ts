@@ -12,7 +12,6 @@ import { readFileSync } from 'node:fs';
 import { DramaReportService } from './report.service';
 import { DramaReportController } from './report.controller';
 import {
-  automaticPlan,
   connection,
   configuration,
   Pending,
@@ -818,13 +817,6 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       );
       for (const stmt of settingsSql.split(';').filter((v) => v.trim()))
         await db.query(stmt);
-      // 缩短重试测试的等待时间，后面还原实际参数并验证 30 部配额。
-      const limit = jest.replaceProperty(automaticPlan, 'dailyLimit', 1);
-      const interval = jest.replaceProperty(
-        automaticPlan,
-        'intervalSeconds',
-        0,
-      );
       await db.query('CREATE TABLE categories(id INT,name TEXT)');
       await db.query(
         'CREATE TABLE filter_options(id INT,name TEXT,is_active INT,filter_type_id INT,display_order INT)',
@@ -1074,6 +1066,13 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
         await service.scan();
       };
       const upload = () => service.upload(1, savedSettings.revision);
+      // 手动入口不依赖扫描，查找不会创建任务。
+      expect(await service.status(1, '', 0, '测试')).toMatchObject({
+        total: 1,
+        rows: [{ series_id: 1, state: 'unreported', episode_count: 2 }],
+      });
+      expect((await service.status(1, '', 0, '%')).total).toBe(0);
+      expect((await service.status(1, '', 0)).total).toBe(0);
       await scan();
       expect((await status()).counts).toEqual({ queued: 1 });
       await service.send();
@@ -1271,7 +1270,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       expect((await status()).counts).toEqual({ success: 1 });
       expect(posts).toBe(6);
       const check = await service.testSettings();
-      expect(check).toEqual({ languages: 1, tags: 2 });
+      expect(check).toEqual({ languages: 1, languageCodes: ['zh'], tags: 2 });
       expect(
         mock.mock.calls.every(
           ([, opts]) =>
@@ -1322,29 +1321,38 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       await scan();
       expect((await status()).counts).toEqual({ success: 1, queued: 54 });
       expect((await service.status(3, 'queued', 0)).rows.length).toBe(14);
-      // 同一部剧在前面的中断重试、修改、重新核对中只计一次。
-      expect((await usage(db, stored)).used).toBe(1);
+      // 所有手动上传、重试和核验均不消耗自动计划额度。
+      expect((await usage(db, stored)).used).toBe(0);
+      expect((await service.status(1, 'success', 1, '')).total).toBe(1);
       await service.send();
       expect((await status()).counts).toMatchObject({ queued: 54 });
       const qr = db.createQueryRunner();
       try {
-        expect(await reserve(qr, stored, 2)).toBe(false);
-        limit.replaceValue(2);
-        interval.replaceValue(3600);
-        const raised = await service.saveSettings(
-          { ...initial, revision: 1 },
+        expect(await reserve(qr, stored, 2, true)).toBe(false);
+        const raised = await service.changePlan(
+          {
+            enabled: true,
+            dailyLimit: 10000,
+            intervalSeconds: 10,
+            revision: 1,
+          },
           1,
         );
-        expect(raised.tokenConfigured).toBe(true);
-        expect(await reserve(qr, stored, 2)).toBe(false);
+        expect(raised.quota).toMatchObject({
+          dailyLimit: 10000,
+          intervalSeconds: 10,
+        });
+        expect(await reserve(qr, stored, 2, false)).toBe(false);
         const next = await settings(db);
+        expect(await reserve(qr, next, 1, true)).toBe(true);
+        expect(await reserve(qr, next, 2, true)).toBe(false);
         expect((await usage(qr, next)).waitSeconds).toBeGreaterThan(0);
         await service.send();
         expect((await status()).counts).toMatchObject({ queued: 54 });
         await db.query(
           'UPDATE drama_report_daily SET started_utc=UTC_TIMESTAMP()-INTERVAL 2 HOUR',
         );
-        expect(await reserve(qr, next, 2)).toBe(true);
+        expect(await reserve(qr, next, 2, true)).toBe(true);
         expect((await usage(db, next)).used).toBe(2);
         await db.query(
           'UPDATE drama_report_daily SET report_day=report_day-INTERVAL 1 DAY',
@@ -1494,8 +1502,6 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
           expect(() => credentials(restricted)).toThrow('允许列表');
 
           // 新部署只需要应用本身已使用的密钥，不提供任何上报环境变量。
-          limit.restore();
-          interval.restore();
           const clean: NodeJS.ProcessEnv = {
             ...process.env,
             APP_SECRET: randomBytes(32).toString('hex'),
@@ -1511,7 +1517,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             enabled: false,
             scope: 'all',
             mediaHosts: ['static.656932.com'],
-            dailyLimit: 30,
+            dailyLimit: 300,
             intervalSeconds: 60,
             keyConfigured: true,
             tokenConfigured: false,
@@ -1535,6 +1541,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             );
           await expect(worker.testSettings()).resolves.toEqual({
             languages: 1,
+            languageCodes: ['zh'],
             tags: 2,
           });
           expect(http).toHaveBeenCalledTimes(2);
@@ -1586,8 +1593,8 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             warning: '',
             counts: { success: 1 },
             quota: {
-              used: 1,
-              dailyLimit: 30,
+              used: 0,
+              dailyLimit: 300,
               intervalSeconds: 60,
               paused: true,
             },
@@ -1597,32 +1604,41 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             '分类「都市故事」未映射，已按短剧上报',
           );
           expect(saved.size).toBe(2);
-          expect(await reserve(qr, policy, 2)).toBe(false);
           const advanceMinute = () =>
             db.query(
               'UPDATE drama_report_daily SET started_utc=UTC_TIMESTAMP()-INTERVAL 61 SECOND WHERE target=?',
               [policy.target],
             );
-          for (let id = 2; id <= 30; id++) {
-            await advanceMinute();
-            expect(await reserve(qr, policy, id)).toBe(true);
-          }
+          const limited = await controller.changePlan(admin, {
+            enabled: true,
+            revision: configured.revision,
+            dailyLimit: 1,
+            intervalSeconds: 60,
+          });
+          const planSettings = await settings(db);
+          expect(await reserve(qr, planSettings, 2, true)).toBe(true);
+          // 自动额度耗尽且处于间隔期，依然能立即手动重试另一部，额度保持不变。
+          await worker.upload(1, limited.revision);
+          await worker.send();
+          expect((await worker.status(1, '', 1)).counts).toEqual({
+            success: 1,
+          });
+          expect((await usage(qr, planSettings)).used).toBe(1);
           await advanceMinute();
-          expect(await reserve(qr, policy, 31)).toBe(false);
-          expect(await reserve(qr, policy, 1)).toBe(true);
-          expect((await usage(qr, policy)).used).toBe(30);
+          expect(await reserve(qr, planSettings, 31, true)).toBe(false);
+          expect(await reserve(qr, planSettings, 2, true)).toBe(true);
           await db.query(
             'UPDATE drama_report_daily SET report_day=report_day-INTERVAL 1 DAY,started_utc=UTC_TIMESTAMP()-INTERVAL 1 DAY WHERE target=?',
             [policy.target],
           );
-          expect(await reserve(qr, policy, 31)).toBe(true);
-          expect((await usage(qr, policy)).used).toBe(1);
+          expect(await reserve(qr, planSettings, 31, true)).toBe(true);
+          expect((await usage(qr, planSettings)).used).toBe(1);
           await controller.update(admin, {
             base: setup.base,
-            revision: configured.revision,
+            revision: limited.revision,
             paused: true,
           });
-          expect(await reserve(qr, policy, 32)).toBe(false);
+          expect(await reserve(qr, planSettings, 32, false)).toBe(false);
           // 升级旧值不会自动发。启用后走真实调度器和同一台账，暂停后仍能手动上传。
           await db.query(
             'UPDATE drama_report_settings SET paused=0 WHERE id=1',
@@ -1647,10 +1663,10 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             intervalSeconds: 60,
           };
           await expect(
-            controller.changePlan(admin, { ...plan, intervalSeconds: 59 }),
+            controller.changePlan(admin, { ...plan, intervalSeconds: 9 }),
           ).rejects.toThrow('间隔');
           await expect(
-            controller.changePlan(admin, { ...plan, dailyLimit: 31 }),
+            controller.changePlan(admin, { ...plan, dailyLimit: 10001 }),
           ).rejects.toThrow('额度');
           const on = await controller.changePlan(admin, plan);
           expect(on).toMatchObject({ enabled: true, quota: { dailyLimit: 3 } });
@@ -1718,7 +1734,12 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
 );
 
 // 接收方在列表中返回导入标记，详情只返回剧集资料。覆盖旧版已建档、本地没有对方 ID 的重试。
-function draftFixture(count = 1, tags: string[] = []) {
+function draftFixture(
+  count = 1,
+  tags: string[] = [],
+  languageName?: string,
+  codes = ['zh'],
+) {
   jest.replaceProperty(process, 'env', { ...env });
   const conf = configuration(connection('test-only'));
   const api = new Remote(conf);
@@ -1730,6 +1751,7 @@ function draftFixture(count = 1, tags: string[] = []) {
       title,
       coverUrl: 'https://img.test/c',
       tags,
+      languageName,
       totalEpisodes: count,
       videos: Array.from({ length: count }, (_, i) => ({
         id: i + 1,
@@ -1737,6 +1759,7 @@ function draftFixture(count = 1, tags: string[] = []) {
         cdn_url: 'https://v.test/' + (i + 1),
         isVertical: 0,
         duration: 60,
+        subtitle_url: languageName ? 'https://v.test/sub.srt' : null,
       })),
     } as unknown as Series,
     'draft-test',
@@ -1783,9 +1806,12 @@ function draftFixture(count = 1, tags: string[] = []) {
       writes.push(path);
     switch (path) {
       case '/drama/all-list':
-        return json({ languages: [{ short_code: 'zh' }] });
+        return json({ languages: codes.map((short_code) => ({ short_code })) });
       case '/drama-tag/list':
-        return list([{ id: 701, name: '甜宠', status: 1 }]);
+        return list([
+          { id: 701, name: '甜宠', status: 1 },
+          { id: 702, name: '日语', status: 1 },
+        ]);
       case '/drama-source-category/list':
         return list([{ id: 72, source_site: 'xiguashort', name: 'AI短剧' }]);
       case '/drama-category/list':
@@ -1826,6 +1852,8 @@ function draftFixture(count = 1, tags: string[] = []) {
   return {
     rows,
     detail,
+    episodes,
+    prepared,
     cp,
     writes,
     save,
@@ -1833,6 +1861,59 @@ function draftFixture(count = 1, tags: string[] = []) {
     run: () => sync(api, prepared, conf.rules, cp),
   };
 }
+
+it.each([
+  [['zh', 'ja-JP'], 'ja-JP', [701, 702]],
+  [['jp', 'zh'], 'jp', [701, 702]],
+  [['zh'], 'zh', [701]],
+  [['zh_CN'], 'zh_CN', [701]],
+] as const)(
+  '日语剧适配接收方编码 %j，保留其他标签和字幕',
+  async (codes, expected, tagIds) => {
+    const f = draftFixture(1, ['甜宠'], '日语', [...codes]);
+    f.detail.translations = [
+      { ...f.prepared.drama.translations[0], language: expected },
+    ];
+    f.detail.tag_ids = tagIds;
+    const result = await f.run();
+    expect(result).toContain('从 ja 改为 ' + expected);
+    expect(f.episodes.get(1)).toMatchObject({
+      subtitles: [
+        { language: expected, subtitle_url: 'https://v.test/sub.srt' },
+      ],
+    });
+    expect(f.prepared.drama.translations[0].language).toBe('ja');
+    expect(f.prepared.episodes[0].subtitles[0].language).toBe('ja');
+  },
+);
+
+it('过滤日语后不覆盖远端已有的其他中文字幕', async () => {
+  const f = draftFixture(1, [], '日语', ['zh']);
+  f.detail.translations = [
+    { ...f.prepared.drama.translations[0], language: 'zh' },
+  ];
+  await f.run();
+  const saved = f.episodes.get(1)!;
+  Object.assign(saved, {
+    subtitles: [
+      {
+        ...f.prepared.episodes[0].subtitles[0],
+        language: 'zh',
+        subtitle_url: 'https://v.test/other.srt',
+      },
+    ],
+  });
+  await expect(f.run()).rejects.toThrow('未自动覆盖');
+  expect(f.writes).toEqual(['/drama-episode/create']);
+});
+
+it('日语和默认语言均不可用时不消耗额度或写入远端', async () => {
+  const f = draftFixture(1, [], '日语', ['en']);
+  f.cp.admit = jest.fn().mockResolvedValue(true);
+  await expect(f.run()).rejects.toThrow('可用编码有 en');
+  expect(f.cp.admit).not.toHaveBeenCalled();
+  expect(f.writes).toEqual([]);
+});
 
 it('主剧方向不一致时须在写入分集前暂停', async () => {
   const f = draftFixture();

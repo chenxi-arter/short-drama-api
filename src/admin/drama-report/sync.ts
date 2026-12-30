@@ -237,6 +237,7 @@ async function syncEpisodes(
   id: number,
   episodes: Episode[],
   cp: Checkpoint,
+  usedFallback: boolean,
 ) {
   const list = async () => {
     const rows = await api.list('/drama-episode/list', { drama_id: id });
@@ -268,6 +269,20 @@ async function syncEpisodes(
       const previous = row
         ? readEpisode(old, no, id, unchangedVideo && !e.subtitles.length)
         : [];
+      // 回退语言不代表本地字幕与接收方现有同语种字幕可互相替换。
+      if (
+        usedFallback &&
+        e.subtitles.some((sub) =>
+          previous.some(
+            (oldSub) =>
+              oldSub.language === sub.language &&
+              oldSub.subtitle_url !== sub.subtitle_url,
+          ),
+        )
+      )
+        throw new Pending(
+          '第 ' + no + ' 集已有其他字幕使用默认语言，未自动覆盖，请核对',
+        );
       // 覆盖保存会清空旧字幕。保留本次没有提供的每一种远端语言。
       const subtitles = [
         ...e.subtitles,
@@ -370,16 +385,77 @@ async function syncEpisodes(
   return written;
 }
 
+// 发送接收方实际返回的 short_code。只接受同语种的已知别名，不随意选第一项。
+function supportedCode(wanted: string, options: Set<string>) {
+  if (options.has(wanted)) return wanted;
+  const normalize = (code: string) =>
+    code.trim().toLowerCase().replace(/_/g, '-');
+  const key = normalize(wanted);
+  const candidates = [key];
+  if (['ja', 'ja-jp', 'jp', 'jpn'].includes(key))
+    candidates.push('ja', 'ja-jp', 'jp', 'jpn');
+  if (key === 'zh') candidates.push('zh-hans', 'zh-cn', 'zh-hans-cn');
+  for (const candidate of candidates) {
+    const found = [...options].find((code) => normalize(code) === candidate);
+    if (found) return found;
+  }
+}
+
+function prepareLanguage(p: Prepared, fallback: string, options: Set<string>) {
+  const translation = p.drama.translations[0];
+  const wanted = translation.language;
+  const matched = supportedCode(wanted, options);
+  const language =
+    matched ??
+    (/^(ja([-_]jp)?|jp|jpn)$/i.test(wanted)
+      ? supportedCode(fallback, options)
+      : undefined);
+  if (!language) {
+    const codes = [...options].slice(0, 8).join('、');
+    throw new Pending(
+      '对方不支持语言 ' + wanted + '，请检查上报语言设置。可用编码有 ' + codes,
+    );
+  }
+  if (wanted === language)
+    return { prepared: p, note: '', usedFallback: false };
+  const filtered = !matched && !!p.languageTag;
+  const note =
+    (filtered ? '已过滤日语标签，' : '') +
+    '剧名、简介和字幕的语言标记从 ' +
+    wanted +
+    ' 改为 ' +
+    language;
+  return {
+    prepared: {
+      ...p,
+      tags: filtered ? p.tags.filter((name) => name !== p.languageTag) : p.tags,
+      drama: { ...p.drama, translations: [{ ...translation, language }] },
+      episodes: p.episodes.map((e) => ({
+        ...e,
+        subtitles: e.subtitles.map((sub) =>
+          sub.language === wanted ? { ...sub, language } : sub,
+        ),
+      })),
+    },
+    note,
+    usedFallback: !matched,
+  };
+}
+
 export async function sync(
   api: Remote,
-  p: Prepared,
+  input: Prepared,
   r: Config['rules'],
   cp: Checkpoint,
 ) {
+  const {
+    prepared: p,
+    note,
+    usedFallback,
+  } = prepareLanguage(input, r.language, await api.languages());
+  if (note) await cp.log('language', note);
   const { episodes, category } = p;
   const translation = p.drama.translations[0];
-  if (!(await api.languages()).has(translation.language))
-    throw new Pending('对方不支持语言 ' + translation.language);
   // 分类和标签都可能写入，须先确认额度和任务仍有效。
   if (!(await cp.admit())) throw new DeferredReport();
   const { sourceId, categoryId } = await api.category(category);
@@ -465,7 +541,7 @@ export async function sync(
     throw new Pending(
       '主剧资料不一致，请确认对方更新接口或手动修正，未写入分集',
     );
-  const written = await syncEpisodes(api, id, episodes, cp);
+  const written = await syncEpisodes(api, id, episodes, cp, usedFallback);
   // 分集保存可能触发对方重新统计主剧，最后再确认免费范围。
   if (written) {
     detail = await verifiedDetail(api, id, drama);
@@ -494,6 +570,7 @@ export async function sync(
       ? '，对方试看开启，免费范围覆盖全集'
       : '') +
     (p.defaultedType ? '，分类「' + category + '」未映射，已按短剧上报' : '') +
-    (expectedTags.size ? '，已核验 ' + expectedTags.size + ' 个标签' : '')
+    (expectedTags.size ? '，已核验 ' + expectedTags.size + ' 个标签' : '') +
+    (note ? '，' + note : '')
   );
 }

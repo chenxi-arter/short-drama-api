@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { DataSource, QueryRunner } from 'typeorm';
-import { configuration } from './config';
+import { configuration, planLimits, validPlan } from './config';
 import { Db, query } from './query';
 import {
   credentials,
@@ -64,6 +64,7 @@ export async function automaticStatus(db: Db) {
   return {
     revision: s.revision,
     configured: s.enabled,
+    limits: planLimits,
     base: s.base,
     scope: s.scope,
     enabled: s.enabled && !s.paused,
@@ -84,15 +85,16 @@ export async function savePlan(
     !input ||
     typeof input.enabled !== 'boolean' ||
     !Number.isInteger(input.revision) ||
-    !Number.isInteger(input.dailyLimit) ||
-    input.dailyLimit < 1 ||
-    input.dailyLimit > 30 ||
-    !Number.isInteger(input.intervalSeconds) ||
-    input.intervalSeconds < 60 ||
-    input.intervalSeconds > 86400
+    !validPlan(input.dailyLimit, input.intervalSeconds)
   )
     throw new BadRequestException(
-      '每日额度应为 1 至 30 部，间隔应为 60 至 86400 秒',
+      '每日额度应为 1 至 ' +
+        planLimits.maxDaily +
+        ' 部，间隔应为 ' +
+        planLimits.minInterval +
+        ' 至 ' +
+        planLimits.maxInterval +
+        ' 秒',
     );
   await db.transaction(async (tx) => {
     await tx.query(

@@ -8,8 +8,23 @@ export class CategoryGap extends Pending {}
 export const digest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-// 联调阶段统一限额，不依赖上报专用环境变量或数据库新增列。
-export const automaticPlan = { dailyLimit: 30, intervalSeconds: 60 };
+// 仅新建或更换接收方时使用默认值。已保存的计划按原设置执行。
+export const automaticPlan = { dailyLimit: 300, intervalSeconds: 60 };
+export const planLimits = {
+  maxDaily: 10000,
+  minInterval: 10,
+  maxInterval: 86400,
+} as const;
+export function validPlan(daily: number, interval: number) {
+  return (
+    Number.isInteger(daily) &&
+    daily >= 1 &&
+    daily <= planLimits.maxDaily &&
+    Number.isInteger(interval) &&
+    interval >= planLimits.minInterval &&
+    interval <= planLimits.maxInterval
+  );
+}
 
 export function reportMediaHosts() {
   const configured = process.env.DRAMA_REPORT_MEDIA_HOSTS?.trim();

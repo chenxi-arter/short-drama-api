@@ -210,6 +210,19 @@ export function prepare(s: Series, key: string, r: Config['rules']) {
       },
     ],
   };
-  return { category, drama, episodes, tags: [...tags], defaultedType };
+  // 语言选项与题材等同名时，过滤语言不能连带删除其他维度。
+  const languageTag = [...s.tags, s.regionName, s.yearName, s.statusName].some(
+    (v) => v?.trim() === localLanguage,
+  )
+    ? undefined
+    : localLanguage;
+  return {
+    category,
+    drama,
+    episodes,
+    tags: [...tags],
+    languageTag,
+    defaultedType,
+  };
 }
 export type Prepared = ReturnType<typeof prepare>;

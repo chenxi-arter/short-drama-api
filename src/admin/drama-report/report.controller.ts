@@ -52,11 +52,18 @@ export class DramaReportController {
     @Query('page') page: string,
     @Query('state') state: string,
     @Query('seriesId') id: string,
+    @Query('view') view?: string,
+    @Query('keyword') keyword?: string,
   ) {
     return this.reports.status(
       Math.min(10000000, Math.max(1, parseInt(page) || 1)),
       state || '',
       parseInt(id) || 0,
+      view === 'manual'
+        ? typeof keyword === 'string'
+          ? keyword.trim().slice(0, 100)
+          : ''
+        : undefined,
     );
   }
   @Get(':id/history')

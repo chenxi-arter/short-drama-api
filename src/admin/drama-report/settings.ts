@@ -10,7 +10,13 @@ import {
   randomBytes,
 } from 'node:crypto';
 import { DataSource, QueryRunner } from 'typeorm';
-import { automaticPlan, destination, digest, reportMediaHosts } from './config';
+import {
+  automaticPlan,
+  destination,
+  digest,
+  reportMediaHosts,
+  validPlan,
+} from './config';
 import { assertStrongSecret } from '../../common/utils/security-env.util';
 
 import { manualBase, resolveReceiver } from './receiver';
@@ -153,10 +159,7 @@ export async function settings(db: Db) {
   const base = storedBase(row, target);
   const configuredPlan =
     (row.paused === planMode.on || row.paused === planMode.off) &&
-    row.daily_limit >= 1 &&
-    row.daily_limit <= 30 &&
-    row.interval_seconds >= 60 &&
-    row.interval_seconds <= 86400;
+    validPlan(row.daily_limit, row.interval_seconds);
   return {
     base,
     target,
@@ -184,7 +187,7 @@ export function credentials(s: Settings) {
         manualBase(s.base) !== s.base))
   )
     throw new BadRequestException('请核对上报地址、服务器允许列表和加密密钥');
-  if (!s.cipher) throw new BadRequestException('请在上报设置中配置令牌');
+  if (!s.cipher) throw new BadRequestException('请在接收方设置中配置令牌');
   try {
     const value = s.cipher.startsWith('v2.')
       ? s.cipher.split('.')[2]
@@ -329,7 +332,7 @@ export async function reserve(
   db: QueryRunner,
   s: Settings,
   id: number,
-  automatic = false,
+  automatic: boolean,
 ) {
   await db.startTransaction();
   try {
@@ -345,6 +348,11 @@ export async function reserve(
     ) {
       await db.rollbackTransaction();
       return false;
+    }
+    // 手动上报只校验配置版本，不受自动计划间隔限制，也不写入自动额度表。
+    if (!automatic) {
+      await db.commitTransaction();
+      return true;
     }
     const result = await query<WriteResult>(
       db,

@@ -43,7 +43,6 @@ import {
   credentials,
   usage,
   reserve,
-  today,
 } from './settings';
 
 type Job = {
@@ -84,7 +83,11 @@ export class DramaReportService {
       const remote = new Remote(credentials(await settings(this.db)));
       const languages = await remote.languages();
       const tags = await remote.tagCatalog();
-      return { languages: languages.size, tags: tags.size };
+      return {
+        languages: languages.size,
+        languageCodes: [...languages],
+        tags: tags.size,
+      };
     } catch (e) {
       throw new BadRequestException(
         e instanceof RemoteFailure
@@ -166,7 +169,7 @@ export class DramaReportService {
       );
       const s = await settings(db);
       if (!s.enabled)
-        throw new BadRequestException('请先在剧集上报中保存接收方地址和令牌');
+        throw new BadRequestException('请先在接收方设置中保存接收方地址和令牌');
       if (s.revision !== revision)
         throw new ConflictException('接收方设置已更改，请刷新后重试');
       if (s.scope !== 'all' && +s.scope !== id)
@@ -196,16 +199,6 @@ export class DramaReportService {
       );
       if (!series)
         throw new BadRequestException('只能上传已完结、已启用且未删除的剧集');
-      const quota = await usage(db, s);
-      if (quota.used >= s.dailyLimit) {
-        const [used] = await query<{ series_id: number }[]>(
-          db,
-          `SELECT series_id FROM drama_report_daily WHERE target=? AND report_day=${today} AND series_id=?`,
-          [s.target, id],
-        );
-        if (!used)
-          throw new BadRequestException('今日上传额度已用完，请明天再试');
-      }
       // 保留旧导入标记和远端 ID。新剧无需等待定时扫描。
       await db.query(
         `INSERT INTO drama_report(target,series_id,import_key,fingerprint,state,message)
@@ -223,7 +216,7 @@ export class DramaReportService {
     }
   }
 
-  // 两种入口共用同一把发送锁和同一份额度。手动任务优先。
+  // 两种入口共用发送锁，只有自动任务需要检查计划、间隔和每日额度。
   @Interval(3000)
   send() {
     return this.run('drama-send', async (db, c, s) => {
@@ -241,10 +234,10 @@ export class DramaReportService {
         );
       }
       let job = active?.state === 'auto_uploading' ? undefined : active;
-      if (!job && s.paused) return;
-      const quota = await usage(db, s);
-      if (quota.waitSeconds > 0) return;
       if (!job) {
+        if (s.paused) return;
+        const quota = await usage(db, s);
+        if (quota.waitSeconds > 0) return;
         const id = await claimAutomatic(db, s, quota.used >= s.dailyLimit);
         if (!id) return;
         [job] = await query<Job[]>(
@@ -347,7 +340,7 @@ export class DramaReportService {
       if (error instanceof DeferredReport) {
         await save({
           state: automatic ? 'queued' : 'pending',
-          message: automatic ? '等待自动上报' : '额度或配置已变更，请重新上传',
+          message: automatic ? '等待自动上报' : '配置已变更，请重新上报',
         });
         return;
       }
@@ -391,7 +384,66 @@ export class DramaReportService {
     }
   }
 
-  async status(pageNo: number, state: string, seriesId: number) {
+  // 手动入口直接从符合条件的系列选剧，即使后台尚未扫描也能上报。
+  private async manualList(
+    s: Settings,
+    page: number,
+    state: string,
+    seriesId: number,
+    keyword: string,
+  ) {
+    const args: (string | number)[] = [s.target];
+    let from = `FROM series s LEFT JOIN drama_report r ON r.series_id=s.id AND r.target=?
+      WHERE s.is_completed=1 AND s.is_active=1 AND s.deleted_at IS NULL`;
+    if (s.scope !== 'all') {
+      from += ' AND s.id=?';
+      args.push(Number(s.scope));
+    }
+    if (seriesId) {
+      from += ' AND s.id=?';
+      args.push(seriesId);
+    } else if (keyword) {
+      from += ' AND LOCATE(?,s.title)>0';
+      args.push(keyword);
+    }
+    const status = "COALESCE(r.state,'unreported')";
+    const groups = await this.db.query<{ state: string; n: string | number }[]>(
+      'SELECT ' +
+        status +
+        ' AS state, COUNT(*) n ' +
+        from +
+        ' GROUP BY ' +
+        status,
+      args,
+    );
+    const counts = Object.fromEntries(
+      groups.map((g) => [g.state, Number(g.n)]),
+    );
+    const total = groups.reduce(
+      (sum, g) => (!state || state === g.state ? sum + Number(g.n) : sum),
+      0,
+    );
+    if (state) {
+      from += ' AND ' + status + '=?';
+      args.push(state);
+    }
+    const rows = await this.db.query<Record<string, unknown>[]>(
+      `SELECT s.id series_id,s.title,r.drama_id,COALESCE(NULLIF(r.episode_count,0),s.total_episodes,0) episode_count,
+       ${status} AS state,r.message,r.failures,r.next_try,r.updated_at ${from}
+       ORDER BY (r.state IN ('requested','uploading','auto_uploading')) DESC,r.updated_at DESC,s.id DESC
+       LIMIT 20 OFFSET ?`,
+      [...args, (page - 1) * 20],
+    );
+    for (const row of rows) row.episode_count = Number(row.episode_count);
+    return { counts, total, rows };
+  }
+
+  async status(
+    pageNo: number,
+    state: string,
+    seriesId: number,
+    keyword?: string,
+  ) {
     const { scope } = destination();
     let warning = '';
     const result = {
@@ -421,6 +473,13 @@ export class DramaReportService {
                   ? error.message
                   : '请检查上报配置';
         }
+      if (keyword !== undefined)
+        return {
+          ...result,
+          revision: s.revision,
+          warning,
+          ...(await this.manualList(s, pageNo, state, seriesId, keyword)),
+        };
       const quota = await usage(this.db, s);
       const [scan] = await this.db.query<ScanStatus[]>(
         `SELECT last_id,completed_at,next_scan,blocked,JSON_UNQUOTE(JSON_EXTRACT(cursor_json,'$.stage')) AS stage FROM drama_report_scan WHERE target=?`,
