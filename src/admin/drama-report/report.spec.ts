@@ -947,6 +947,8 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       let summaryMissing: number[] = [];
       let firstSubtitleConfigured = true;
       let resetFreeOnSave = false;
+      let duringSummary: (() => Promise<unknown>) | undefined;
+      const publications: unknown[] = [];
       const saved = new Map<number, MockBody>();
       const list = (rows: unknown[]) =>
         json({ list: rows, total_num: rows.length, page: 1 });
@@ -1005,6 +1007,12 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
               if (!body) throw new Error();
               draft = { ...body, id: 7 };
               return json(null);
+            case '/drama/status':
+              publications.push(body);
+              if (!body || body.id !== draft.id || body.status !== 1)
+                throw new Error();
+              draft.status = body.status;
+              return json(null);
             case '/drama/update':
               draft = { ...draft, ...body };
               return json(null);
@@ -1041,6 +1049,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
               }
               return json(null);
             case '/drama/episode-subtitle-list':
+              await duringSummary?.();
               return json({
                 missing_episode_nos: summaryMissing,
                 list: [
@@ -1116,7 +1125,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       for (const invalid of [
         { trailer_episode_num: 1 },
         { is_vip_only: 1 },
-        { trial_enabled: 1, status: 1 },
+        { trial_enabled: 1, status: 1, is_vip_only: 1 },
         { trial_enabled: 1, trailer_episode_num: 1 },
         { trial_enabled: 2 },
         { price_per_episode: 0 },
@@ -1132,6 +1141,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       await upload();
       await service.send();
       expect((await status()).counts).toEqual({ failed: 1 });
+      expect(publications).toEqual([]);
       await upload();
       await Promise.all([
         service.send(),
@@ -1157,13 +1167,11 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
         if (typeof body !== 'string') throw new Error('缺少请求 ' + path);
         expect(shape(JSON.parse(body))).toEqual(expected);
       }
+      expect(publications).toEqual([{ id: 7, status: 1 }]);
+      expect(draft.status).toBe(1);
       expect(
-        mock.mock.calls.some(
-          ([input]) =>
-            input instanceof URL && input.pathname.endsWith('/drama/status'),
-        ),
-      ).toBe(false);
-      expect(draft.status).toBe(0);
+        (await service.history(1)).some((e) => e.state === 'published'),
+      ).toBe(true);
       expect(draft.tag_ids).toBe('41,42');
       expect(tagRows.map((t) => t.name)).toEqual(['热血', '普通话']);
       expect((await service.history(1)).some((e) => e.state === 'tags')).toBe(
@@ -1253,7 +1261,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       draft.trailer_episode_num = 1;
       await upload();
       await service.send();
-      expect(draft).toMatchObject(access);
+      expect(draft).toMatchObject({ ...access, status: 1 });
       expect((await status()).counts).toEqual({ success: 1 });
       // 整剧都没有字幕，分集完成后如果接收方重置免费集数，必须先挂起。
       saved.clear();
@@ -1266,7 +1274,7 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
       resetFreeOnSave = false;
       await upload();
       await service.send();
-      expect(draft).toMatchObject(access);
+      expect(draft).toMatchObject({ ...access, status: 1 });
       expect((await status()).counts).toEqual({ success: 1 });
       expect(posts).toBe(6);
       const check = await service.testSettings();
@@ -1687,10 +1695,15 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
             revision: on.revision,
             clearBlock: true,
           });
+          // 既有草稿在自动任务中复用并上架，不重建、不重复传集。
+          draft.status = 0;
+          const previousPublications = publications.length;
           const oldCreates = creates;
           await worker.send();
           expect(http.mock.calls.length).toBeGreaterThan(beforeAuto);
           expect(creates).toBe(oldCreates);
+          expect(draft.status).toBe(1);
+          expect(publications).toHaveLength(previousPublications + 1);
           expect((await worker.status(1, '', 1)).counts).toEqual({
             success: 1,
           });
@@ -1719,6 +1732,30 @@ const testPort = process.env.DRAMA_TEST_MYSQL_PORT;
           expect((await worker.status(1, '', 1)).counts).toEqual({
             success: 1,
           });
+          expect(publications).toHaveLength(previousPublications + 1);
+          // 上传过程中本地停用或隐藏分集，即使远端已收齐也不能发布。
+          draft.status = 0;
+          for (const [change, revert] of [
+            [
+              'UPDATE series SET is_active=0 WHERE id=1',
+              'UPDATE series SET is_active=1 WHERE id=1',
+            ],
+            [
+              "UPDATE episodes SET status='hidden' WHERE id=1",
+              "UPDATE episodes SET status='published' WHERE id=1",
+            ],
+          ]) {
+            duringSummary = () => db.query(change);
+            await worker.upload(1, stopped.revision);
+            await worker.send();
+            expect((await worker.status(1, '', 1)).counts).toEqual({
+              pending: 1,
+            });
+            expect(draft.status).toBe(0);
+            await db.query(revert);
+          }
+          duringSummary = undefined;
+          expect(publications).toHaveLength(previousPublications + 1);
         } finally {
           Object.assign(process.env, env);
         }
@@ -1789,11 +1826,18 @@ function draftFixture(
   const list = (items: unknown[]) =>
     json({ list: items, total_num: items.length, page: 1 });
   const writes: string[] = [];
+  const onSummary = jest.fn<void, []>();
+  const publish = jest.fn((body: unknown) => {
+    expect(body).toEqual({ id, status: 1 });
+    detail.status = 1;
+    return json(null);
+  });
   const save = jest
     .fn<Promise<void>, [Record<string, string | number>]>()
     .mockResolvedValue(undefined);
   const cp: Checkpoint = {
     admit: () => Promise.resolve(true),
+    beforePublish: () => Promise.resolve(),
     save,
     log: () => Promise.resolve(),
     drama_id: null,
@@ -1820,6 +1864,10 @@ function draftFixture(
         return json([{ id: 72 }]);
       case '/drama/list':
         return list(rows);
+      case '/drama/status':
+        if (typeof options?.body !== 'string')
+          throw new Error('缺少上架请求体');
+        return publish(JSON.parse(options.body));
       case '/drama/detail':
         return json(detail);
       case '/drama-episode/list':
@@ -1844,6 +1892,7 @@ function draftFixture(
       case '/drama-episode/detail':
         return json(episodes.get(Number(url.searchParams.get('id'))));
       case '/drama/episode-subtitle-list':
+        onSummary();
         return json(summary);
       default:
         throw new Error('unexpected request');
@@ -1856,6 +1905,8 @@ function draftFixture(
     prepared,
     cp,
     writes,
+    publish,
+    onSummary,
     save,
     summary,
     run: () => sync(api, prepared, conf.rules, cp),
@@ -1904,7 +1955,7 @@ it('过滤日语后不覆盖远端已有的其他中文字幕', async () => {
     ],
   });
   await expect(f.run()).rejects.toThrow('未自动覆盖');
-  expect(f.writes).toEqual(['/drama-episode/create']);
+  expect(f.writes).toEqual(['/drama-episode/create', '/drama/status']);
 });
 
 it('日语和默认语言均不可用时不消耗额度或写入远端', async () => {
@@ -1954,12 +2005,16 @@ it('列表唯一标记和详情一致时复用草稿，核验 151 集，再次�
   const f = draftFixture(151);
   const message = await f.run();
   expect(message).toContain('已核验 151 集');
-  expect(message).toContain('草稿未直接关联采集分类');
+  expect(message).toContain('已上架');
+  expect(message).toContain('未直接关联采集分类');
   expect(message).toContain('对方试看开启');
-  expect(f.writes).toEqual(Array(151).fill('/drama-episode/create'));
+  expect(f.writes).toEqual([
+    ...Array<string>(151).fill('/drama-episode/create'),
+    '/drama/status',
+  ]);
   f.cp.drama_id = 3010;
   await expect(f.run()).resolves.toContain('本次写入 0 集');
-  expect(f.writes).toHaveLength(151);
+  expect(f.writes).toHaveLength(152);
   f.summary.list.pop();
   await expect(f.run()).rejects.toThrow('未覆盖全部集号');
 });
@@ -1987,7 +2042,10 @@ it.each([
   [{ category_ids: [] }, '业务分类'],
   [{ source_category_ids: [73] }, '采集分类'],
   [{ source_category_ids: null }, '采集分类'],
-  [{ status: 1 }, '采集分类'],
+  [{ status: 1, source_category_ids: [73] }, '采集分类'],
+  [{ status: 2 }, '已下架'],
+  [{ status: '2' }, '已下架'],
+  [{ status: null }, '上架状态'],
   [{ is_vip_only: 1 }, '免费设置'],
   [{ trailer_episode_num: 0 }, '免费设置'],
 ] as const)('草稿回查冲突时不写分集 %j', async (patch, reason) => {
@@ -2013,4 +2071,71 @@ it('旧记录已有查找标题但查不到原标记时不重建', async () => {
   f.rows.length = 0;
   await expect(f.run()).rejects.toThrow('未重复创建');
   expect(f.writes).toHaveLength(0);
+});
+
+it('缺集不提交上架请求', async () => {
+  const f = draftFixture();
+  f.summary.list.pop();
+  await expect(f.run()).rejects.toThrow('未覆盖全部集号');
+  expect(f.publish).not.toHaveBeenCalled();
+});
+
+it('上传期间对方下架，不自动恢复', async () => {
+  const f = draftFixture();
+  f.cp.log = (state) => {
+    if (state === 'sent') f.detail.status = 2;
+    return Promise.resolve();
+  };
+  await expect(f.run()).rejects.toThrow('已下架');
+  expect(f.publish).not.toHaveBeenCalled();
+});
+
+it('上架响应丢失时回读，已生效则重跑也不重复提交', async () => {
+  const f = draftFixture();
+  f.publish.mockImplementationOnce(() => {
+    f.detail.status = '1';
+    throw new Error('lost response');
+  });
+  await expect(f.run()).resolves.toContain('已上架');
+  await expect(f.run()).resolves.toContain('已上架');
+  expect(f.publish).toHaveBeenCalledTimes(1);
+});
+
+it('上架返回成功但仍是草稿，保留待处理，重试仅补上架', async () => {
+  const f = draftFixture();
+  f.publish.mockReturnValueOnce(json(null));
+  await expect(f.run()).rejects.toThrow('仍显示草稿');
+  await expect(f.run()).resolves.toContain('已上架');
+  expect(f.writes).toEqual([
+    '/drama-episode/create',
+    '/drama/status',
+    '/drama/status',
+  ]);
+});
+
+it('上架鉴权失败仍阻断自动任务', async () => {
+  const f = draftFixture();
+  f.publish.mockReturnValueOnce(new Response('{}', { status: 403 }));
+  await expect(f.run()).rejects.toThrow(StopBatch);
+});
+
+it('对方已上架但本次无需写分集，仍以最后一次读取的下架状态为准', async () => {
+  const f = draftFixture();
+  await f.run();
+  f.onSummary.mockImplementationOnce(() => {
+    f.detail.status = 2;
+  });
+  await expect(f.run()).rejects.toThrow('已下架');
+  expect(f.publish).toHaveBeenCalledTimes(1);
+});
+
+it('上架后对方改变免费范围，不标记成功', async () => {
+  const f = draftFixture();
+  f.publish.mockImplementationOnce(() => {
+    f.detail.status = 1;
+    f.detail.trailer_episode_num = 0;
+    return json(null);
+  });
+  await expect(f.run()).rejects.toThrow('已上架');
+  expect(f.publish).toHaveBeenCalledTimes(1);
 });

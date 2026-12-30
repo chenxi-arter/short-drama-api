@@ -90,7 +90,8 @@ export function configuration(
   const updatePath = env.REMOTE_DRAMA_UPDATE_PATH || '';
   if (
     updatePath &&
-    (!/^\/drama\/[\w-]+$/.test(updatePath) || updatePath === '/drama/create')
+    (!/^\/drama\/[\w-]+$/.test(updatePath) ||
+      /^\/drama\/(create|status)$/i.test(updatePath))
   )
     throw new Error('主剧更新路径无效');
   // 本地 category_id 与接收方的 content_type 是两套编号。逐剧按分类名称匹配。

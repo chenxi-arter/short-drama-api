@@ -1,4 +1,11 @@
-import { CategoryGap, Config, digest, Pending, RemoteFailure } from './config';
+import {
+  CategoryGap,
+  Config,
+  digest,
+  Pending,
+  RemoteFailure,
+  StopBatch,
+} from './config';
 import { isTagId, positive, Remote, RemoteRow as Row } from './remote';
 import { Prepared, http } from './source';
 
@@ -7,6 +14,7 @@ type Episode = Prepared['episodes'][number];
 export class DeferredReport extends Error {}
 export interface Checkpoint {
   admit: () => Promise<boolean>;
+  beforePublish: () => Promise<void>;
   drama_id: number | null;
   lookup_title: string | null;
   save: (patch: Record<string, number | string>) => Promise<void>;
@@ -41,6 +49,15 @@ const matches = (
 
 const isDraft = (row: Row) => row.status === 0 || row.status === '0';
 
+const isPublished = (row: Row) => row.status === 1 || row.status === '1';
+
+function checkStatus(detail: Row) {
+  if (detail.status === 2 || detail.status === '2')
+    throw new Pending('对方已下架，保留原状态，未自动重新上架');
+  if (!isDraft(detail) && !isPublished(detail))
+    throw new Pending('对方未返回有效的主剧上架状态，已停止写入');
+}
+
 function verifyCategory(detail: Row, categoryId: number, sourceId: number) {
   const business = ids(detail.category_ids);
   if (!business.includes(categoryId))
@@ -50,10 +67,9 @@ function verifyCategory(detail: Row, categoryId: number, sourceId: number) {
   if (business.some((id) => id !== categoryId))
     throw new Pending('对方有额外业务分类，请人工核对，未自动移除');
   if (ids(detail.source_category_ids).includes(sourceId)) return;
-  // api.category 已回查业务分类与采集分类的绑定。创建草稿的接口没有剧级采集分类入参。
+  // api.category 已回查业务分类与采集分类的绑定。建剧接口没有剧级采集分类入参。
   // 只接受明确的空数组和唯一正确的业务分类，不把分类间绑定冒充剧级归属。
   if (
-    isDraft(detail) &&
     business.length === 1 &&
     Array.isArray(detail.source_category_ids) &&
     detail.source_category_ids.length === 0
@@ -121,15 +137,13 @@ async function verifiedDetail(
   return detail;
 }
 
-// 接口约定试看从首个非免费集开始。仅草稿可兼容开关被置为 1，且必须覆盖全部集数。
+// 试看从首个非免费集开始。上架后也可能保留该开关，必须确保全集免费且非 VIP。
 function fullAccess(detail: Row, last: number) {
   const trial = detail.trial_enabled;
   return (
     positiveInteger(detail.trailer_episode_num) >= last &&
     (detail.is_vip_only === 0 || detail.is_vip_only === '0') &&
-    (trial === 0 ||
-      trial === '0' ||
-      (isDraft(detail) && (trial === 1 || trial === '1'))) &&
+    (trial === 0 || trial === '0' || trial === 1 || trial === '1') &&
     positiveInteger(detail.price_per_episode) > 0
   );
 }
@@ -442,6 +456,29 @@ function prepareLanguage(p: Prepared, fallback: string, options: Set<string>) {
   };
 }
 
+// 状态接口成功时 data=null。响应丢失也先回读同一部剧，不盲目重发上架请求。
+async function publish(api: Remote, id: number, drama: Prepared['drama']) {
+  let failure = '';
+  try {
+    await api.call('/drama/status', { id, status: 1 });
+  } catch (error) {
+    if (error instanceof StopBatch || !(error instanceof RemoteFailure))
+      throw error;
+    failure = error.message + '，';
+  }
+  let detail: Row;
+  try {
+    detail = await verifiedDetail(api, id, drama);
+  } catch (error) {
+    if (error instanceof StopBatch) throw error;
+    throw new Pending(failure + '上架结果未确认，请核对对方主剧状态后重试');
+  }
+  checkStatus(detail);
+  if (!isPublished(detail))
+    throw new Pending(failure + '对方仍显示草稿，请核对上架权限和主剧状态');
+  return detail;
+}
+
 export async function sync(
   api: Remote,
   input: Prepared,
@@ -490,6 +527,8 @@ export async function sync(
   } else {
     detail = await verifiedDetail(api, id, drama);
   }
+  checkStatus(detail);
+  const wasPublished = isPublished(detail);
   const actualTags = detailTags(detail);
   let tagsMatch = sameTags(actualTags, expectedTags);
   const changed =
@@ -518,6 +557,7 @@ export async function sync(
       offline_at: detail.offline_at,
     });
     detail = await verifiedDetail(api, id, drama);
+    checkStatus(detail);
     tagsMatch = sameTags(detailTags(detail), expectedTags);
   }
   // 已有剧改分类时，仅挂起这一部，避免阻塞其余历史剧。
@@ -542,21 +582,36 @@ export async function sync(
       '主剧资料不一致，请确认对方更新接口或手动修正，未写入分集',
     );
   const written = await syncEpisodes(api, id, episodes, cp, usedFallback);
-  // 分集保存可能触发对方重新统计主剧，最后再确认免费范围。
-  if (written) {
-    detail = await verifiedDetail(api, id, drama);
+  // 续传即使没写分集，也要读取最新状态，避免覆盖上传期间的下架操作。
+  detail = await verifiedDetail(api, id, drama);
+  checkStatus(detail);
+  verifyCategory(detail, categoryId, sourceId);
+  if (!sameTags(detailTags(detail), expectedTags))
+    throw new Pending('分集写入后主剧标签不一致，请核对远端标签');
+  if (!fullAccess(detail, drama.trailer_episode_num))
+    throw new Pending(
+      '分集写入后免费设置回查不一致，请核对免费集数、VIP 和试看开关',
+    );
+  if (!sameDrama(detail, drama))
+    throw new Pending('分集写入后主剧资料不一致，请核对远端详情');
+  if (isDraft(detail)) {
+    if (wasPublished)
+      throw new Pending('上报期间对方已改回草稿，未自动重新上架');
+    await cp.log('publishing', '全集上传完成，正在上架');
+    await cp.beforePublish();
+    detail = await publish(api, id, drama);
+    await cp.log('published', '已确认远端短剧 #' + id + ' 上架');
     verifyCategory(detail, categoryId, sourceId);
-    if (!sameTags(detailTags(detail), expectedTags))
-      throw new Pending('分集写入后主剧标签不一致，请核对远端标签');
-    if (!fullAccess(detail, drama.trailer_episode_num))
+    if (
+      !sameDrama(detail, drama) ||
+      !sameTags(detailTags(detail), expectedTags)
+    )
       throw new Pending(
-        '分集写入后免费设置回查不一致，请核对免费集数、VIP 和试看开关',
+        '对方已上架，但免费设置、主剧资料或标签发生变化，请及时检查',
       );
-    if (!sameDrama(detail, drama))
-      throw new Pending('分集写入后主剧资料不一致，请核对远端详情');
   }
   return (
-    '已核验 ' +
+    '已上架，已核验 ' +
     episodes.length +
     ' 集的免费设置，本地带字幕 ' +
     episodes.filter((e) => e.subtitles.length).length +
@@ -564,7 +619,7 @@ export async function sync(
     written +
     ' 集' +
     (!ids(detail.source_category_ids).includes(sourceId)
-      ? '，业务分类已核对，草稿未直接关联采集分类'
+      ? '，业务分类已核对，未直接关联采集分类'
       : '') +
     (Number(detail.trial_enabled) === 1
       ? '，对方试看开启，免费范围覆盖全集'

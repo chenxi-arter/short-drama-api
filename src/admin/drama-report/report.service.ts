@@ -312,11 +312,21 @@ export class DramaReportService {
         drama_id: job.drama_id ? Number(job.drama_id) : null,
         lookup_title: job.lookup_title,
         admit: () => reserve(db, policy, Number(job.series_id), automatic),
+        beforePublish: async () => {
+          // 传输期间可能有剧被停用、分集被隐藏或替换。只发布本次实际上传的版本。
+          const [latest] = await loadSeries(db, [Number(job.series_id)]);
+          if (!latest) throw new Pending('本地已停用、删除或未完结，未上架');
+          if (digest([latest, c.rules]) !== signature)
+            throw new Pending(
+              '上传期间本地资料或已发布分集有变，未上架，请重新上报',
+            );
+        },
         save,
         log: async (event, note, episode, fingerprint) => {
           await log(event, note, episode, fingerprint);
           if (
             event === 'draft' ||
+            event === 'publishing' ||
             ((event === 'sent' || event === 'verified') &&
               episode &&
               (episode === 1 ||
@@ -325,7 +335,7 @@ export class DramaReportService {
           ) {
             await save({
               message:
-                event === 'draft'
+                event === 'draft' || event === 'publishing'
                   ? note
                   : (event === 'sent' ? '已提交至第 ' : '已核验至第 ') +
                     episode +
